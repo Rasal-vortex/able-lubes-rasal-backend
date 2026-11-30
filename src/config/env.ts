@@ -28,3 +28,4 @@ if (!parsed.success) {
 export const env = parsed.data;
 
 export const CREDIT_BILL_CANCELLATION_WINDOW_HOURS = 24;
+export const CREDIT_BILL_CANCELLATION_TRANSACTION_TIMEOUT_MS = 15000;

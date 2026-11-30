@@ -7,7 +7,7 @@ import { validateQuantity } from "../../shared/quantity.js";
 import { purchaseCancellationBlockers } from "../purchases/purchase-eligibility.js";
 import { applySupplierCredits } from "../payments/supplier-credit.service.js";
 import { createPurchaseInitialPayment } from "../payments/payment.service.js";
-import { CREDIT_BILL_CANCELLATION_WINDOW_HOURS } from "../../config/env.js";
+import { CREDIT_BILL_CANCELLATION_TRANSACTION_TIMEOUT_MS, CREDIT_BILL_CANCELLATION_WINDOW_HOURS } from "../../config/env.js";
 import { synchronizeProductListingDefault } from "../products/product-default.js";
 
 const dec = (n: Prisma.Decimal | number | string) => new Prisma.Decimal(n);
@@ -518,6 +518,8 @@ async function cancelSaleWithinTransaction(
       const recordedCollected = sale.payments
         .filter((payment) => payment.method === "CASH" || payment.method === "UPI")
         .reduce((total, payment) => total.add(payment.amount), dec(0));
+      if (sale.creditBill && input.actualPayments !== undefined && input.actualPayments.length === 0 && recordedCollected.gt(0))
+        throw new ApiError(400, "Enter the actual received payments before cancelling this credit sale");
       const actualPayments = input.actualPayments ?? sale.payments
         .filter((payment) => payment.method === "CASH" || payment.method === "UPI")
         .map((payment) => ({ amount: payment.amount, method: payment.method as "CASH" | "UPI" }));
@@ -667,6 +669,7 @@ async function cancelSaleWithinTransaction(
         if (changed.count !== 1)
           throw new ApiError(409, "Stock batch changed during sale cancellation; retry the request");
       }
+      const stockMovements: Prisma.StockMovementCreateManyInput[] = [];
       for (const [productId, quantity] of quantitiesByProduct) {
         const product = await tx.product.update({
           where: { id: productId },
@@ -676,7 +679,7 @@ async function cancelSaleWithinTransaction(
         const productBatchIds = [...quantitiesByBatch.entries()]
           .filter(([batchId]) => batches.get(batchId)?.productId === productId);
         for (const [batchId, restoredQuantity] of productBatchIds) {
-          await tx.stockMovement.create({ data: {
+          stockMovements.push({
             productId,
             inventoryBatchId: batchId,
             type: "ADJUSTMENT",
@@ -686,9 +689,10 @@ async function cancelSaleWithinTransaction(
             reason: `Sale cancellation ${sale.invoiceNumber}`,
             notes: reason,
             createdById: userId,
-          } });
+          });
         }
       }
+      if (stockMovements.length) await tx.stockMovement.createMany({ data: stockMovements });
       for (const productId of quantitiesByProduct.keys()) {
         await synchronizeProductListingDefault(tx, productId);
       }
@@ -714,20 +718,21 @@ export async function cancelCreditBillSale(
   const actualPayments = input.actualPayments;
   if (input.actualReceivedConfirmed !== true || actualPayments === undefined)
     throw new ApiError(400, "Confirm the amount actually received before cancelling this credit sale");
-  return prisma.$transaction(async (tx) => {
-    const bill = await tx.customerCreditBill.findUnique({ where: { id: creditBillId }, select: { id: true, saleId: true } });
-    if (!bill) throw new ApiError(404, "Credit bill not found");
-    if (!bill.saleId) throw new ApiError(409, "Only Billing-generated credit bills can be cancelled as sales");
-    if (!actualPayments.length) {
-      const recordedReceipts = await tx.customerPayment.aggregate({
-        where: { saleId: bill.saleId, method: { in: ["CASH", "UPI"] } },
-        _sum: { amount: true },
-      });
-      if ((recordedReceipts._sum.amount ?? dec(0)).gt(0))
-        throw new ApiError(400, "Enter the actual received payments before cancelling this credit sale");
-    }
-    return cancelSaleWithinTransaction(tx, bill.saleId, { ...input, actualPayments }, userId);
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  try {
+    return await prisma.$transaction(async (tx) => {
+      const bill = await tx.customerCreditBill.findUnique({ where: { id: creditBillId }, select: { id: true, saleId: true } });
+      if (!bill) throw new ApiError(404, "Credit bill not found");
+      if (!bill.saleId) throw new ApiError(409, "Only Billing-generated credit bills can be cancelled as sales");
+      return cancelSaleWithinTransaction(tx, bill.saleId, { ...input, actualPayments }, userId);
+    }, {
+      isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+      timeout: CREDIT_BILL_CANCELLATION_TRANSACTION_TIMEOUT_MS,
+    });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2028")
+      throw new ApiError(503, "Credit bill cancellation timed out. No cancellation was confirmed; refresh the bill before taking further action.");
+    throw error;
+  }
 }
 
 export async function settleCreditBillRefund(

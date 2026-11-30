@@ -502,6 +502,7 @@ export async function supplierLedger(id: string) {
       purchaseNumber: purchase.purchaseNumber,
       supplierInvoiceNumber: purchase.supplierInvoiceNumber,
       date: purchase.purchaseDate,
+      createdAt: purchase.createdAt,
       status: purchase.status,
       total: purchase.totalAmount.toFixed(2),
       paid: purchasePaid.toFixed(2),
