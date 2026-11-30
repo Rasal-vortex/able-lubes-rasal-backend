@@ -131,6 +131,18 @@ export const reportModel = {
       id: true, reason: true, returnedAt: true, amount: true, creditAppliedAmount: true, settlementType: true,
       returnedBy: { select: { name: true } },
       sale: { select: { id: true, invoiceNumber: true, customer: { select: { name: true } } } },
+      items: { select: {
+        quantity: true,
+        saleItem: { select: {
+          quantity: true,
+          displayQuantity: true,
+          displayUnitNameSnapshot: true,
+          displayUnitSymbolSnapshot: true,
+          unitNameSnapshot: true,
+          unitSymbolSnapshot: true,
+          product: { select: { name: true } },
+        } },
+      } },
       settlements: { select: { id: true, type: true, amount: true, method: true, reference: true, createdAt: true } },
     },
     orderBy: { returnedAt: "asc" },

@@ -354,6 +354,17 @@ export async function dailySales(date: string) {
       creditAppliedAmount: salesReturn.creditAppliedAmount.toFixed(2),
       settlementType: salesReturn.settlementType,
       returnedBy: salesReturn.returnedBy?.name ?? null,
+      items: salesReturn.items.map((item) => ({
+        productName: item.saleItem.product.name,
+        quantity: item.quantity.toString(),
+        displayQuantity: item.saleItem.displayQuantity == null || item.saleItem.displayQuantity.isZero() || item.saleItem.quantity.isZero()
+          ? null
+          : item.quantity.mul(item.saleItem.displayQuantity).div(item.saleItem.quantity).toDecimalPlaces(3, Prisma.Decimal.ROUND_HALF_UP).toString(),
+        displayUnitName: item.saleItem.displayUnitNameSnapshot,
+        displayUnitSymbol: item.saleItem.displayUnitSymbolSnapshot,
+        unitName: item.saleItem.unitNameSnapshot,
+        unitSymbol: item.saleItem.unitSymbolSnapshot,
+      })),
       settlements: salesReturn.settlements.map((row) => ({ id: row.id, type: row.type, amount: row.amount.toFixed(2), method: row.method, reference: row.reference, date: row.createdAt })),
     })),
   };
