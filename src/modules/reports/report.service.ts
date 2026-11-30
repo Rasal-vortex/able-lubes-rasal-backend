@@ -574,6 +574,7 @@ export async function supplierLedger(id: string) {
 export async function purchaseReport(from: Date, to: Date) {
   const [rows, cancellations] = await Promise.all([reportModel.purchases(from, to), reportModel.purchaseCancellations(from, to)]);
   const grossPurchases = sum(rows.map((row) => row.totalAmount));
+  const postedPurchaseTotal = sum(rows.filter((row) => row.status === "POSTED").map((row) => row.totalAmount));
   const cancelledAmount = sum(cancellations.map((row) => row.purchase.totalAmount));
   const events = [
     ...rows.map((row) => ({
@@ -610,6 +611,7 @@ export async function purchaseReport(from: Date, to: Date) {
     cancelledPurchaseCount: rows.filter((row) => row.status === "CANCELLED").length,
     total: grossPurchases,
     grossTotal: grossPurchases,
+    postedPurchaseTotal,
     cancellationCount: cancellations.length,
     cancellationTotal: cancelledAmount,
     netTotal: decimal(grossPurchases).sub(cancelledAmount).toFixed(2),
