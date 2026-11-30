@@ -2,10 +2,29 @@ import { Prisma } from "../../../generated/prisma/client.js";
 
 export const purchaseSerializer = (purchase: any) => ({
   ...purchase,
+  requestHash: undefined,
+  paid: (purchase.payments ?? []).reduce((sum: Prisma.Decimal, payment: any) => {
+    const reversed = (payment.reversals ?? []).reduce((total: Prisma.Decimal, row: any) => total.add(row.amount), new Prisma.Decimal(0));
+    return sum.add(Prisma.Decimal.max(new Prisma.Decimal(0), payment.amount.sub(reversed)));
+  }, new Prisma.Decimal(0)).toFixed(2),
   creditApplied: purchase.status === "CANCELLED" ? "0.00" : (purchase.supplierCreditApplications ?? [])
     .filter((application: any) => !(application.reversals?.length))
     .reduce((sum: Prisma.Decimal, application: any) => sum.add(application.amount), new Prisma.Decimal(0))
     .toFixed(2),
+  outstanding: purchase.status === "CANCELLED" ? "0.00" : Prisma.Decimal.max(new Prisma.Decimal(0), purchase.totalAmount.sub(
+    (purchase.payments ?? []).reduce((sum: Prisma.Decimal, payment: any) => {
+      const reversed = (payment.reversals ?? []).reduce((total: Prisma.Decimal, row: any) => total.add(row.amount), new Prisma.Decimal(0));
+      return sum.add(Prisma.Decimal.max(new Prisma.Decimal(0), payment.amount.sub(reversed)));
+    }, new Prisma.Decimal(0)),
+  ).sub((purchase.supplierCreditApplications ?? []).filter((application: any) => !(application.reversals?.length)).reduce((sum: Prisma.Decimal, application: any) => sum.add(application.amount), new Prisma.Decimal(0)))).toFixed(2),
+  paymentStatus: purchase.status === "CANCELLED" ? "UNPAID" : (() => {
+    const paid = (purchase.payments ?? []).reduce((sum: Prisma.Decimal, payment: any) => {
+      const reversed = (payment.reversals ?? []).reduce((total: Prisma.Decimal, row: any) => total.add(row.amount), new Prisma.Decimal(0));
+      return sum.add(Prisma.Decimal.max(new Prisma.Decimal(0), payment.amount.sub(reversed)));
+    }, new Prisma.Decimal(0));
+    const creditApplied = (purchase.supplierCreditApplications ?? []).filter((application: any) => !(application.reversals?.length)).reduce((sum: Prisma.Decimal, application: any) => sum.add(application.amount), new Prisma.Decimal(0));
+    return paid.add(creditApplied).gte(purchase.totalAmount) ? "PAID" : paid.add(creditApplied).gt(0) ? "PARTIALLY_PAID" : "UNPAID";
+  })(),
   cancellation: purchase.cancellation ? (() => {
     const refund = purchase.cancellation.supplierRefund;
     const settled = refund?.settlements?.flatMap((settlement: any) => settlement.lines ?? [])
@@ -15,6 +34,7 @@ export const purchaseSerializer = (purchase: any) => ({
       id: purchase.cancellation.id,
       idempotencyKey: purchase.cancellation.idempotencyKey,
       reason: purchase.cancellation.reason,
+      cancellationMode: purchase.cancellation.cancellationMode ?? null,
       cancelledAt: purchase.cancellation.cancelledAt,
       refund: refund ? {
         id: refund.id,
@@ -50,5 +70,10 @@ export const purchaseSerializer = (purchase: any) => ({
       unitSymbol: item.product.unit.symbol ?? null,
       unitAllowsDecimals: item.product.unit.allowsDecimals,
     },
+  })),
+  payments: purchase.payments?.map((payment: any) => ({
+    ...payment,
+    amount: payment.amount.toFixed(2),
+    paymentDate: payment.paymentDate,
   })),
 });

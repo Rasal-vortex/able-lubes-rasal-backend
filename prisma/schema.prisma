@@ -70,10 +70,15 @@ enum PurchaseStatus {
   CANCELLED
 }
 
+enum PurchaseCancellationMode {
+  LEDGER_ONLY
+}
+
 enum StockMovementType {
   OPENING_STOCK
   ADJUSTMENT
   SALE_RETURN
+  PURCHASE_RECEIPT
   PURCHASE_CANCEL
 }
 
@@ -523,6 +528,7 @@ model CustomerCreditBillPayment {
 model Purchase {
   id                    String         @id @default(uuid()) @db.Uuid
   idempotencyKey        String?        @unique @map("idempotency_key") @db.Uuid
+  requestHash           String?        @map("request_hash") @db.VarChar(64)
   purchaseNumber        String         @unique @map("purchase_number")
   supplierId            String         @map("supplier_id") @db.Uuid
   supplier              Supplier       @relation(fields: [supplierId], references: [id], onDelete: Restrict)
@@ -602,6 +608,8 @@ model ProductUpdateOperation {
 
 model SupplierPayment {
   id             String        @id @default(uuid()) @db.Uuid
+  idempotencyKey String?       @unique @map("idempotency_key") @db.Uuid
+  requestHash    String?       @map("request_hash") @db.VarChar(64)
   supplierId     String        @map("supplier_id") @db.Uuid
   supplier       Supplier      @relation(fields: [supplierId], references: [id], onDelete: Restrict)
   purchaseId     String?       @map("purchase_id") @db.Uuid
@@ -692,6 +700,7 @@ model PurchaseCancellation {
   purchaseId      String   @unique @map("purchase_id") @db.Uuid
   purchase        Purchase @relation(fields: [purchaseId], references: [id], onDelete: Restrict)
   reason          String
+  cancellationMode PurchaseCancellationMode? @map("cancellation_mode")
   cancelledAt     DateTime @default(now()) @map("cancelled_at") @db.Timestamptz(3)
   cancelledById   String?  @map("cancelled_by_id") @db.Uuid
   cancelledBy     User?    @relation(fields: [cancelledById], references: [id], onDelete: Restrict)

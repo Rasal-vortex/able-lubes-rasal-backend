@@ -67,13 +67,13 @@ export const reportModel = {
         totalAmount: true,
         status: true,
         supplier: { select: { name: true } },
-        cancellation: { select: { reason: true, cancelledAt: true } },
+        cancellation: { select: { reason: true, cancellationMode: true, cancelledAt: true } },
       },
       orderBy: { purchaseDate: "asc" },
     }),
   purchaseCancellations: (from: Date, to: Date) => prisma.purchaseCancellation.findMany({
     where: { cancelledAt: { gte: from, lte: to } },
-    select: { id: true, reason: true, cancelledAt: true, purchase: { select: { id: true, purchaseNumber: true, supplierInvoiceNumber: true, purchaseDate: true, totalAmount: true, supplier: { select: { name: true } } } } },
+    select: { id: true, reason: true, cancellationMode: true, cancelledAt: true, purchase: { select: { id: true, purchaseNumber: true, supplierInvoiceNumber: true, purchaseDate: true, totalAmount: true, supplier: { select: { name: true } } } } },
     orderBy: { cancelledAt: "asc" },
   }),
   expenses: (from: Date, to: Date) =>
@@ -180,7 +180,7 @@ export const reportModel = {
           },
           payments: { select: { id: true, paymentGroupId: true, amount: true, method: true, paymentDate: true, receiptNumber: true, reversals: { select: { amount: true, reason: true, createdAt: true } }, transferDecisions: { select: { wasTransferred: true, cancellation: { select: { purchaseId: true, cancelledAt: true } } } } } },
           supplierCreditApplications: { select: { id: true, creditId: true, amount: true, reversals: { select: { amount: true } } } },
-          cancellation: { select: { reason: true, cancelledAt: true, cancelledBy: { select: { id: true, name: true } }, paymentReversals: { select: { originalPaymentId: true, amount: true } }, supplierRefund: { select: { id: true, amount: true, settlements: { select: { id: true, idempotencyKey: true, settledAt: true, lines: { select: { amount: true, method: true, reference: true, originalPaymentId: true, originalPayment: { select: { method: true, receiptNumber: true } } } } } } } } } },
+          cancellation: { select: { reason: true, cancellationMode: true, cancelledAt: true, cancelledBy: { select: { id: true, name: true } }, paymentReversals: { select: { originalPaymentId: true, amount: true } }, supplierRefund: { select: { id: true, amount: true, settlements: { select: { id: true, idempotencyKey: true, settledAt: true, lines: { select: { amount: true, method: true, reference: true, originalPaymentId: true, originalPayment: { select: { method: true, receiptNumber: true } } } } } } } } } },
         },
         orderBy: [
           { purchaseDate: "asc" },

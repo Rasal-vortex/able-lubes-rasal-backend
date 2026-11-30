@@ -32,6 +32,7 @@ export const customerPaymentSchema = z
   });
 export const supplierPaymentSchema = z
   .object({
+    idempotencyKey: z.uuid(),
     supplierId: z.uuid(),
     purchaseId: z.uuid(),
     amount: z.coerce.number().finite().positive().max(9999999999.99).optional(),

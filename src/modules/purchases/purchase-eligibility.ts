@@ -11,10 +11,6 @@ export function purchaseCancellationBlockers(purchase: any) {
       add("its original purchase batch is missing or does not match.");
       continue;
     }
-    if (batch.status !== "ACTIVE") add("its original batch is no longer active.");
-    if (!batch.remainingQuantity.eq(batch.receivedQuantity)) add("some of its purchased stock is no longer available.");
-    if (batch.saleItems?.length) add("its batch has sale or return history.");
-    if (batch.stockMovements?.length) add("its batch has stock adjustment or movement history.");
   }
   return blockers;
 }

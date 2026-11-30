@@ -6,6 +6,7 @@ import { calculateInvoice, calculateLine } from "../../shared/money.js";
 import { validateQuantity } from "../../shared/quantity.js";
 import { purchaseCancellationBlockers } from "../purchases/purchase-eligibility.js";
 import { applySupplierCredits } from "../payments/supplier-credit.service.js";
+import { createPurchaseInitialPayment } from "../payments/payment.service.js";
 import { CREDIT_BILL_CANCELLATION_WINDOW_HOURS } from "../../config/env.js";
 import { synchronizeProductListingDefault } from "../products/product-default.js";
 
@@ -346,15 +347,20 @@ export async function updateSaleCoupon(id: string, input: any) {
   );
 }
 
-export async function createPurchase(input: any) {
+export async function createPurchase(input: any, userId?: string) {
+  const requestHash = createHash("sha256").update(JSON.stringify({ ...input, idempotencyKey: undefined })).digest("hex");
   try {
     return await prisma.$transaction(
       async (tx) => {
         const duplicate = await tx.purchase.findUnique({
           where: { idempotencyKey: input.idempotencyKey },
-          include: { items: { include: { product: { include: { unit: true } }, inventoryBatch: true } }, payments: true, supplierCreditApplications: { include: { reversals: true } } },
+          include: { items: { include: { product: { include: { unit: true } }, inventoryBatch: true } }, payments: { include: { reversals: true } }, supplierCreditApplications: { include: { reversals: true } } },
         });
-        if (duplicate) return duplicate;
+        if (duplicate) {
+          if (duplicate.requestHash && duplicate.requestHash !== requestHash)
+            throw new ApiError(409, "This purchase request key was already used for different purchase details");
+          return duplicate;
+        }
 
         const productIds: string[] = [...new Set<string>(input.items.map((item: any) => item.productId))];
         const products = await tx.product.findMany({
@@ -385,9 +391,13 @@ export async function createPurchase(input: any) {
         } catch {
           throw new ApiError(400, "Purchase discount cannot exceed subtotal");
         }
+        const initialPaymentAmount = input.initialPayment ? dec(input.initialPayment.amount) : dec(0);
+        if (initialPaymentAmount.isNegative() || initialPaymentAmount.gt(totals.total))
+          throw new ApiError(400, "Initial payment cannot exceed the final purchase total");
         const purchase = await tx.purchase.create({
         data: {
           idempotencyKey: input.idempotencyKey,
+          requestHash,
           purchaseNumber: `PUR-${Date.now()}-${randomUUID().slice(0, 8).toUpperCase()}`,
           supplierId: input.supplierId,
           supplierInvoiceNumber: input.supplierInvoiceNumber,
@@ -406,33 +416,58 @@ export async function createPurchase(input: any) {
           unitNameSnapshot: product.unit.name, unitSymbolSnapshot: product.unit.symbol,
           unitAllowsDecimalsSnapshot: product.unit.allowsDecimals,
         } });
-        await tx.inventoryBatch.create({ data: {
+        const batch = await tx.inventoryBatch.create({ data: {
           productId: product.id, purchaseItemId: purchaseItem.id,
           label: null,
           receivedQuantity: quantity, remainingQuantity: quantity,
           purchaseRate: rate, sellingRate, mrp: mrp == null ? null : mrp,
           receivedAt: input.purchaseDate ?? new Date(), source: "PURCHASE", status: "ACTIVE",
         } });
-        await tx.product.update({ where: { id: product.id }, data: {
+        const updatedProduct = await tx.product.update({ where: { id: product.id }, data: {
           currentStock: { increment: quantity }, purchaseRate: rate,
+        } });
+        await tx.stockMovement.create({ data: {
+          productId: product.id,
+          inventoryBatchId: batch.id,
+          type: "PURCHASE_RECEIPT",
+          direction: "IN",
+          quantity,
+          stockAfter: updatedProduct.currentStock,
+          reason: "Purchase stock received",
+          notes: purchase.purchaseNumber,
+          createdById: userId,
         } });
       }
       for (const productId of productIds) {
         await synchronizeProductListingDefault(tx, productId);
       }
+      if (input.initialPayment) {
+        await createPurchaseInitialPayment(tx, {
+          supplierId: purchase.supplierId,
+          purchaseId: purchase.id,
+          amount: initialPaymentAmount,
+          method: input.initialPayment.method,
+          notes: input.initialPayment.notes,
+        });
+      }
       await applySupplierCredits(tx, purchase.supplierId);
       return tx.purchase.findUniqueOrThrow({ where: { id: purchase.id }, include: {
-        items: { include: { product: { include: { unit: true } }, inventoryBatch: true } }, payments: true,
+        items: { include: { product: { include: { unit: true } }, inventoryBatch: true } }, payments: { include: { reversals: true } },
         supplierCreditApplications: { include: { reversals: true } },
       } });
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 15_000 },
     );
   } catch (error) {
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && ["P2002", "P2034"].includes(error.code)) {
       const duplicate = await prisma.purchase.findUnique({ where: { idempotencyKey: input.idempotencyKey }, include: {
-        items: { include: { product: { include: { unit: true } }, inventoryBatch: true } }, payments: true, supplierCreditApplications: { include: { reversals: true } },
+        items: { include: { product: { include: { unit: true } }, inventoryBatch: true } }, payments: { include: { reversals: true } }, supplierCreditApplications: { include: { reversals: true } },
       } });
-      if (duplicate) return duplicate;
+      if (duplicate) {
+        if (duplicate.requestHash && duplicate.requestHash !== requestHash)
+          throw new ApiError(409, "This purchase request key was already used for different purchase details");
+        return duplicate;
+      }
+      if (error.code === "P2034") throw new ApiError(409, "Purchase creation changed concurrently; retry the same purchase request");
     }
     throw error;
   }
@@ -867,6 +902,7 @@ export async function cancelPurchase(id: string, input: any = { idempotencyKey: 
           idempotencyKey: input.idempotencyKey,
           purchaseId: purchase.id,
           reason,
+          cancellationMode: "LEDGER_ONLY",
           cancelledById: userId,
         },
         include: { paymentReversals: true },
@@ -933,56 +969,6 @@ export async function cancelPurchase(id: string, input: any = { idempotencyKey: 
             },
           });
         }
-      }
-      const quantitiesByProduct = new Map<string, Prisma.Decimal>();
-      for (const item of purchase.items) {
-        quantitiesByProduct.set(item.productId, (quantitiesByProduct.get(item.productId) ?? new Prisma.Decimal(0)).add(item.quantity));
-        const batch = item.inventoryBatch!;
-        const changedBatch = await tx.inventoryBatch.updateMany({
-          where: {
-            id: batch.id,
-            status: "ACTIVE",
-            remainingQuantity: batch.receivedQuantity,
-          },
-          data: {
-            remainingQuantity: 0,
-            status: "CANCELLED",
-          },
-        });
-        if (changedBatch.count !== 1)
-          throw new ApiError(409, "Purchase batch changed during cancellation; retry the request");
-      }
-      const stockAfterByProduct = new Map<string, Prisma.Decimal>();
-      for (const [productId, quantity] of quantitiesByProduct) {
-        const changed = await tx.product.updateMany({
-          where: { id: productId, currentStock: { gte: quantity } },
-          data: { currentStock: { decrement: quantity } },
-        });
-        if (changed.count !== 1)
-          throw new ApiError(
-            409,
-            "Purchase cannot be cancelled because some purchased stock has already been sold or adjusted",
-          );
-        const product = await tx.product.findUniqueOrThrow({ where: { id: productId }, select: { currentStock: true } });
-        stockAfterByProduct.set(productId, product.currentStock);
-      }
-      for (const item of purchase.items) {
-        await tx.stockMovement.create({
-          data: {
-            productId: item.productId,
-            inventoryBatchId: item.inventoryBatch!.id,
-            type: "PURCHASE_CANCEL",
-            direction: "OUT",
-            quantity: item.quantity,
-            stockAfter: stockAfterByProduct.get(item.productId)!,
-            reason: `Purchase cancellation ${purchase.purchaseNumber}`,
-            notes: reason,
-            createdById: userId,
-          },
-        });
-      }
-      for (const productId of quantitiesByProduct.keys()) {
-        await synchronizeProductListingDefault(tx, productId);
       }
       await applySupplierCredits(tx, purchase.supplierId);
       const finalCancellation = await tx.purchaseCancellation.findUniqueOrThrow({

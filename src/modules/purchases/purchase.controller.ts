@@ -3,7 +3,7 @@ import * as service from "./purchase.service.js";
 export const create = async (req: Request, res: Response) =>
   res
     .status(201)
-    .json({ success: true, data: await service.createPurchase(req.body) });
+    .json({ success: true, data: await service.createPurchase(req.body, req.user!.id) });
 export const cancel = async (req: Request, res: Response) =>
   res.json({
     success: true,

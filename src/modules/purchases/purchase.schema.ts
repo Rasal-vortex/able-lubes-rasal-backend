@@ -28,6 +28,11 @@ export const createPurchaseSchema = z.object({
   supplierInvoiceNumber: z.string().trim().max(100).optional(),
   purchaseDate: z.coerce.date().optional(),
   discountAmount: z.coerce.number().finite().min(0).default(0),
+  initialPayment: z.object({
+    amount: z.coerce.number().finite().positive().max(9999999999.99).refine((value) => Math.abs(value * 100 - Math.round(value * 100)) < 1e-7, "Payment amount can have at most two decimal places"),
+    method: z.enum(["CASH", "UPI"]),
+    notes: z.string().trim().max(1000).optional(),
+  }).optional(),
   items: z.array(purchaseLineSchema).min(1).max(100),
 });
 

@@ -510,6 +510,7 @@ export async function supplierLedger(id: string) {
       cancellationEligibility: { eligible: purchase.status === "POSTED" && blockers.length === 0, reasons: blockers.map((blocker) => blocker.reason), blockers },
       cancellation: purchase.cancellation ? {
         reason: purchase.cancellation.reason,
+        cancellationMode: purchase.cancellation.cancellationMode ?? null,
         cancelledAt: purchase.cancellation.cancelledAt,
         cancelledBy: purchase.cancellation.cancelledBy,
         refund: refund ? {
@@ -599,6 +600,7 @@ export async function purchaseReport(from: Date, to: Date) {
       cancellationAmount: row.purchase.totalAmount.neg().toFixed(2),
       netAmount: row.purchase.totalAmount.neg().toFixed(2),
       status: "CANCELLED" as const,
+      cancellationMode: row.cancellationMode ?? null,
     })),
   ].sort((left, right) => left.date.getTime() - right.date.getTime() || left.purchaseNumber.localeCompare(right.purchaseNumber));
   return {
@@ -610,7 +612,7 @@ export async function purchaseReport(from: Date, to: Date) {
     cancellationCount: cancellations.length,
     cancellationTotal: cancelledAmount,
     netTotal: decimal(grossPurchases).sub(cancelledAmount).toFixed(2),
-    cancellations: cancellations.map((row) => ({ id: row.id, date: row.cancelledAt, purchaseId: row.purchase.id, purchaseNumber: row.purchase.supplierInvoiceNumber || row.purchase.purchaseNumber, supplierName: row.purchase.supplier.name, amount: row.purchase.totalAmount.toFixed(2), reason: row.reason })),
+    cancellations: cancellations.map((row) => ({ id: row.id, date: row.cancelledAt, cancellationMode: row.cancellationMode ?? null, purchaseId: row.purchase.id, purchaseNumber: row.purchase.supplierInvoiceNumber || row.purchase.purchaseNumber, supplierName: row.purchase.supplier.name, amount: row.purchase.totalAmount.toFixed(2), reason: row.reason })),
     data: rows.map((row) => ({ ...row, totalAmount: row.totalAmount.toFixed(2), subtotal: row.subtotal.toFixed(2), discountAmount: row.discountAmount.toFixed(2) })),
     events,
   };
