@@ -5,8 +5,8 @@ export const reportModel = {
       where: {
         status: "POSTED",
         ...(includeSettled
-          ? { OR: [{ billDate: { gte: from, lte: to } }, { settledAt: { gte: from, lte: to } }] }
-          : { billDate: { gte: from, lte: to } }),
+          ? { OR: [{ billDate: { gte: from, lt: to } }, { settledAt: { gte: from, lt: to } }] }
+          : { billDate: { gte: from, lt: to } }),
       },
       select: {
         id: true,
@@ -36,7 +36,7 @@ export const reportModel = {
       orderBy: { billDate: "asc" },
     }),
   salesReturns: (from: Date, to: Date) => prisma.salesReturn.findMany({
-    where: { returnedAt: { gte: from, lte: to } },
+    where: { returnedAt: { gte: from, lt: to } },
     select: {
       id: true, saleId: true, amount: true, returnedAt: true, reason: true,
       sale: { select: { id: true, invoiceNumber: true, billDate: true, settledAt: true, creditBill: { select: { id: true } }, customer: { select: { name: true } } } },
@@ -56,7 +56,7 @@ export const reportModel = {
   }),
   purchases: (from: Date, to: Date) =>
     prisma.purchase.findMany({
-      where: { status: { in: ["POSTED", "CANCELLED"] }, purchaseDate: { gte: from, lte: to } },
+      where: { status: { in: ["POSTED", "CANCELLED"] }, purchaseDate: { gte: from, lt: to } },
       select: {
         id: true,
         purchaseNumber: true,
@@ -72,13 +72,13 @@ export const reportModel = {
       orderBy: { purchaseDate: "asc" },
     }),
   purchaseCancellations: (from: Date, to: Date) => prisma.purchaseCancellation.findMany({
-    where: { cancelledAt: { gte: from, lte: to } },
+    where: { cancelledAt: { gte: from, lt: to } },
     select: { id: true, reason: true, cancellationMode: true, cancelledAt: true, purchase: { select: { id: true, purchaseNumber: true, supplierInvoiceNumber: true, purchaseDate: true, totalAmount: true, supplier: { select: { name: true } } } } },
     orderBy: { cancelledAt: "asc" },
   }),
   expenses: (from: Date, to: Date) =>
     prisma.expense.findMany({
-      where: { expenseDate: { gte: from, lte: to } },
+      where: { expenseDate: { gte: from, lt: to } },
       select: { expenseDate: true, amount: true },
     }),
   dailyPayments: (from: Date, to: Date) => prisma.customerPayment.findMany({

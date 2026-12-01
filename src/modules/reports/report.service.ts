@@ -111,6 +111,26 @@ function localDayStart(date: string) {
   return new Date(instant);
 }
 
+function nextCalendarDay(date: string) {
+  const next = new Date(`${date}T00:00:00.000Z`);
+  next.setUTCDate(next.getUTCDate() + 1);
+  return next.toISOString().slice(0, 10);
+}
+
+/**
+ * Date-only report filters are business-local calendar dates. Timestamp filters
+ * remain supported with their prior inclusive-end semantics for API callers.
+ */
+export function reportDateRange(from: string, to: string): [Date, Date] {
+  const dateOnly = /^\d{4}-\d{2}-\d{2}$/;
+  if (dateOnly.test(from) && dateOnly.test(to))
+    return [localDayStart(from), localDayStart(nextCalendarDay(to))];
+
+  const fromInstant = new Date(from);
+  const toInclusive = new Date(to);
+  return [fromInstant, new Date(toInclusive.getTime() + 1)];
+}
+
 export async function dailySales(date: string) {
   const from = localDayStart(date);
   const [year, month, day] = date.split("-").map(Number);
@@ -373,11 +393,11 @@ export async function dailySales(date: string) {
 export async function profitReport(from: Date, to: Date) {
   const [rows, returns] = await Promise.all([reportModel.sales(from, to, true), reportModel.salesReturns(from, to)]);
   const expenses = await reportModel.expenses(from, to);
-  const dailyBuckets = new Map<string, { grossProfit: Prisma.Decimal; expenses: Prisma.Decimal }>();
+  const dailyBuckets = new Map<string, { settledSales: Prisma.Decimal; grossProfit: Prisma.Decimal; expenses: Prisma.Decimal }>();
   let recognizedRevenue = decimal(0);
   const getBucket = (date: Date) => {
     const key = bucketDate(date);
-    const bucket = dailyBuckets.get(key) ?? { grossProfit: decimal(0), expenses: decimal(0) };
+    const bucket = dailyBuckets.get(key) ?? { settledSales: decimal(0), grossProfit: decimal(0), expenses: decimal(0) };
     dailyBuckets.set(key, bucket);
     return bucket;
   };
@@ -385,7 +405,7 @@ export async function profitReport(from: Date, to: Date) {
     sale.settledAt ?? (sale.creditBill ? null : sale.billDate);
   const invoices = rows.flatMap((sale) => {
     const settledAt = recognitionDate(sale);
-    if (!settledAt || settledAt < from || settledAt > to) return [];
+    if (!settledAt || settledAt < from || settledAt >= to) return [];
     const lineRevenueTotal = sale.items.reduce((value, item) => value.add(item.lineTotal), decimal(0));
     let allocatedSaleAmount = decimal(0);
     const items = sale.items.map((item, index) => {
@@ -411,6 +431,7 @@ export async function profitReport(from: Date, to: Date) {
       const recognizedCost = Prisma.Decimal.max(decimal(0), cost.sub(returnedCost));
       const profit = recognizedSaleAmount.sub(recognizedCost);
       recognizedRevenue = recognizedRevenue.add(recognizedSaleAmount);
+      getBucket(settledAt).settledSales = getBucket(settledAt).settledSales.add(recognizedSaleAmount);
       getBucket(settledAt).grossProfit = getBucket(settledAt).grossProfit.add(profit);
       return {
         productId: item.product.id,
@@ -423,8 +444,9 @@ export async function profitReport(from: Date, to: Date) {
         profit: profit.toFixed(2),
       };
     });
+    const recognizedSaleAmount = items.reduce((total, item) => total.add(item.saleAmount), decimal(0));
     return items.some((item) => Number(item.saleAmount) > 0)
-      ? [{ invoiceNumber: sale.invoiceNumber, date: settledAt, items }]
+      ? [{ id: sale.id, saleId: sale.id, eventType: "SALE", invoiceNumber: sale.invoiceNumber, customer: sale.customer?.name ?? "Walk-in customer", paymentMethods: [...new Set(sale.payments.map((payment) => payment.method))], date: settledAt, recognizedSalesAmount: recognizedSaleAmount.toFixed(2), items }]
       : [];
   });
   const returnEvents = returns.flatMap((salesReturn) => {
@@ -436,6 +458,7 @@ export async function profitReport(from: Date, to: Date) {
       const costBasis = saleItem.costSnapshotSource ??
         (saleItem.inventoryBatch ? "VERIFIED_BATCH" : "LEGACY_ESTIMATE");
       const profitReversal = item.amount.sub(item.costAmount);
+      getBucket(salesReturn.returnedAt).settledSales = getBucket(salesReturn.returnedAt).settledSales.sub(item.amount);
       getBucket(salesReturn.returnedAt).grossProfit = getBucket(salesReturn.returnedAt).grossProfit.sub(profitReversal);
       return {
         productId: saleItem.product.id,
@@ -449,20 +472,25 @@ export async function profitReport(from: Date, to: Date) {
       };
     });
     recognizedRevenue = recognizedRevenue.sub(salesReturn.amount);
-    return [{ invoiceNumber: salesReturn.sale.invoiceNumber, date: salesReturn.returnedAt, items }];
+    return [{ id: salesReturn.id, saleId: salesReturn.sale.id, eventType: "RETURN", invoiceNumber: salesReturn.sale.invoiceNumber, customer: salesReturn.sale.customer?.name ?? "Walk-in customer", date: salesReturn.returnedAt, recognizedSalesAmount: salesReturn.amount.negated().toFixed(2), items }];
   });
   for (const expense of expenses) {
     getBucket(expense.expenseDate).expenses = getBucket(expense.expenseDate).expenses.add(expense.amount);
   }
   const daily = [...dailyBuckets.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, bucket]) => {
+    const settledSales = bucket.settledSales.toDecimalPlaces(2);
     const grossProfit = bucket.grossProfit.toDecimalPlaces(2);
     const dayExpenses = bucket.expenses.toDecimalPlaces(2);
-    return { date, grossProfit: grossProfit.toFixed(2), expenses: dayExpenses.toFixed(2), netProfit: grossProfit.sub(dayExpenses).toFixed(2) };
+    return { date, settledSales: settledSales.toFixed(2), grossProfit: grossProfit.toFixed(2), expenses: dayExpenses.toFixed(2), netProfit: grossProfit.sub(dayExpenses).toFixed(2) };
   });
   // Use the same rounded daily values as the Daily Summary so its rows reconcile exactly to the card.
   const totalProfit = daily.reduce((total, row) => total.add(row.grossProfit), decimal(0));
   const totalExpenses = daily.reduce((total, row) => total.add(row.expenses), decimal(0));
   const finalProfit = daily.reduce((total, row) => total.add(row.netProfit), decimal(0));
+  const settledSalesEvents = [
+    ...invoices,
+    ...returnEvents,
+  ].sort((a, b) => a.date.getTime() - b.date.getTime());
   return {
     totals: {
       netSales: recognizedRevenue.toFixed(2),
@@ -472,6 +500,7 @@ export async function profitReport(from: Date, to: Date) {
     },
     invoices,
     returns: returnEvents,
+    settledSalesEvents,
     daily,
   };
 }
@@ -718,12 +747,13 @@ export async function supplierOutstanding() {
   }));
 }
 export async function monthlySummary(from: Date, to: Date) {
-  const [sales, salesReturns, purchases, purchaseCancellations, expenses] = await Promise.all([
+  const [sales, salesReturns, purchases, purchaseCancellations, expenses, settledReport] = await Promise.all([
     reportModel.sales(from, to),
     reportModel.salesReturns(from, to),
     reportModel.purchases(from, to),
     reportModel.purchaseCancellations(from, to),
     reportModel.expenses(from, to),
+    profitReport(from, to),
   ]);
   const groups = new Map<string, any>();
   const apply = (date: Date, key: string, amount: any) => {
@@ -731,6 +761,7 @@ export async function monthlySummary(from: Date, to: Date) {
     const x = groups.get(bucket) ?? {
       month: bucket,
       sales: decimal(0),
+      settledSales: decimal(0),
       purchases: decimal(0),
       expenses: decimal(0),
     };
@@ -739,12 +770,15 @@ export async function monthlySummary(from: Date, to: Date) {
   };
   sales.forEach((x) => apply(x.billDate, "sales", x.totalAmount));
   salesReturns.forEach((x) => apply(x.returnedAt, "sales", x.amount.neg()));
+  for (const event of settledReport.settledSalesEvents)
+    apply(event.date, "settledSales", event.recognizedSalesAmount);
   purchases.forEach((x) => apply(x.purchaseDate, "purchases", x.totalAmount));
   purchaseCancellations.forEach((x) => apply(x.cancelledAt, "purchases", x.purchase.totalAmount.neg()));
   expenses.forEach((x) => apply(x.expenseDate, "expenses", x.amount));
   return [...groups.values()].map((x) => ({
     ...x,
     sales: x.sales.toFixed(2),
+    settledSales: x.settledSales.toFixed(2),
     purchases: x.purchases.toFixed(2),
     expenses: x.expenses.toFixed(2),
   }));

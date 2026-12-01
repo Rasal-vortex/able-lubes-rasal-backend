@@ -227,6 +227,18 @@ async function createReturnWithinTransaction(tx: Prisma.TransactionClient, saleI
   if (creditAppliedAmount.gt(0) && sale.creditBill) {
     await tx.customerCreditBill.update({ where: { id: sale.creditBill.id }, data: { billAmount: { decrement: creditAppliedAmount } } });
   }
+  if (sale.creditBill && !sale.settledAt && creditBillOutstanding.gt(0)) {
+    const outstandingAfterReturn = Prisma.Decimal.max(
+      dec(0),
+      sale.creditBill.billAmount.sub(creditAppliedAmount).sub(creditBillPaid),
+    );
+    if (outstandingAfterReturn.isZero()) {
+      await tx.sale.update({
+        where: { id: sale.id },
+        data: { paymentStatus: "PAID", settledAt: salesReturn.returnedAt },
+      });
+    }
+  }
   if (input.settlementType === "CUSTOMER_CREDIT" && settlementAmount.gt(0)) {
     await tx.customerStoreCreditTransaction.create({ data: { customerId: sale.customerId!, type: "CREDIT", amount: settlementAmount, salesReturnId: salesReturn.id } });
   }

@@ -479,26 +479,26 @@ export const openApiDocument = {
             name: "from",
             in: "query",
             required: true,
-            schema: { type: "string", format: "date-time" },
+            schema: { oneOf: [{ type: "string", format: "date" }, { type: "string", format: "date-time" }] },
           },
           {
             name: "to",
             in: "query",
             required: true,
-            schema: { type: "string", format: "date-time" },
+            schema: { oneOf: [{ type: "string", format: "date" }, { type: "string", format: "date-time" }] },
           },
         ],
         responses: {
           "200": {
             description:
-              "Item profit using sale-time purchase costs, total expenses, and final profit",
+              "Settlement-dated net sales, item profit using sale-time purchase costs, total expenses, and final profit",
           },
         },
       },
     },
     "/reports/monthly": {
       get: {
-        summary: "Monthly sales, purchase and expense totals; excludes profit",
+        summary: "Monthly bill-date sales plus separate settlement-dated sales, purchase and expense totals; excludes profit",
         security: [{ bearerAuth: [] }],
         responses: { "200": { description: "Monthly summary" } },
       },

@@ -1,6 +1,9 @@
 import { prisma } from "../../config/prisma.js";
 export const paymentModel = {
-  sale: (id: string, db: any = prisma) => db.sale.findUnique({ where: { id } }),
+  sale: (id: string, db: any = prisma) => db.sale.findUnique({
+    where: { id },
+    include: { creditBill: { select: { billAmount: true } } },
+  }),
   salePayments: (id: string, db: any = prisma) =>
     db.customerPayment.aggregate({
       where: { saleId: id },

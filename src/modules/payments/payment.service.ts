@@ -35,8 +35,10 @@ export async function recordCustomerPayment(input: any) {
           "Payment customer must match the invoice customer",
         );
       const payments = await paymentModel.salePayments(sale.id, tx);
-      const outstanding = sale.totalAmount.sub(
-        payments._sum.amount ?? amount(0),
+      const authoritativeBillAmount = sale.creditBill?.billAmount ?? sale.totalAmount;
+      const outstanding = Prisma.Decimal.max(
+        amount(0),
+        authoritativeBillAmount.sub(payments._sum.amount ?? amount(0)),
       );
       const paymentAmount = amount(input.amount);
       if (paymentAmount.gt(outstanding))
