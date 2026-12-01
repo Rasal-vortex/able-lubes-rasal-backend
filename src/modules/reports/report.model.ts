@@ -191,8 +191,9 @@ export const reportModel = {
             },
           },
           payments: { select: { id: true, paymentGroupId: true, amount: true, method: true, paymentDate: true, receiptNumber: true, reversals: { select: { amount: true, reason: true, createdAt: true } }, transferDecisions: { select: { wasTransferred: true, cancellation: { select: { purchaseId: true, cancelledAt: true } } } } } },
+          incomingPaymentReallocations: { select: { id: true, sourcePurchaseId: true, targetPurchaseId: true, originalPaymentId: true, predecessorReallocationId: true, amount: true, createdAt: true, reversals: { select: { amount: true, createdAt: true, reason: true } }, originalPayment: { select: { paymentGroupId: true, amount: true, method: true, paymentDate: true, receiptNumber: true } } } },
           supplierCreditApplications: { select: { id: true, creditId: true, amount: true, reversals: { select: { amount: true } } } },
-          cancellation: { select: { reason: true, cancellationMode: true, cancelledAt: true, cancelledBy: { select: { id: true, name: true } }, paymentReversals: { select: { originalPaymentId: true, amount: true } }, supplierRefund: { select: { id: true, amount: true, settlements: { select: { id: true, idempotencyKey: true, settledAt: true, lines: { select: { amount: true, method: true, reference: true, originalPaymentId: true, originalPayment: { select: { method: true, receiptNumber: true } } } } } } } } } },
+          cancellation: { select: { reason: true, cancellationMode: true, cancelledAt: true, cancelledBy: { select: { id: true, name: true } }, paymentReversals: { select: { originalPaymentId: true, amount: true } }, supplierRefund: { select: { id: true, amount: true, allocations: { select: { originalPaymentId: true, amount: true, originalPayment: { select: { method: true, receiptNumber: true, paymentDate: true, paymentGroupId: true } } } }, settlements: { select: { id: true, idempotencyKey: true, settledAt: true, lines: { select: { amount: true, method: true, reference: true, originalPaymentId: true, originalPayment: { select: { method: true, receiptNumber: true } } } } } } } } } },
         },
         orderBy: [
           { purchaseDate: "asc" },
@@ -221,12 +222,13 @@ export const reportModel = {
         totalAmount: true,
         supplier: { select: { id: true, name: true, phone: true } },
         payments: { select: { amount: true, reversals: { select: { amount: true } } } },
+        incomingPaymentReallocations: { select: { amount: true, reversals: { select: { amount: true } } } },
         supplierCreditApplications: { select: { amount: true, reversals: { select: { amount: true } } } },
       },
     }),
   supplierCredits: (supplierId?: string) => prisma.supplierCredit.findMany({
     where: supplierId ? { supplierId } : undefined,
-    select: { id: true, supplierId: true, amount: true, createdAt: true, sourcePaymentId: true, supplier: { select: { id: true, name: true, phone: true } }, applications: { select: { amount: true, reversals: { select: { amount: true } } } }, reversals: { select: { amount: true } } },
+    select: { id: true, supplierId: true, amount: true, createdAt: true, sourcePaymentId: true, supplier: { select: { id: true, name: true, phone: true } }, applications: { select: { amount: true, reversals: { select: { amount: true } } } }, reversals: { select: { amount: true } }, reconciliations: { select: { amount: true } } },
     orderBy: [{ createdAt: "asc" }, { id: "asc" }],
   }),
   supplierRefunds: (supplierId?: string) => prisma.supplierRefund.findMany({

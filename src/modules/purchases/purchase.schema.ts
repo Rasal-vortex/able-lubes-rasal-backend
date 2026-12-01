@@ -45,6 +45,7 @@ const supplierRefundLineSchema = z.object({
 
 export const cancelPurchaseSchema = z.object({
   idempotencyKey: z.uuid(),
+  previewToken: z.string().length(64),
   reason: z.string().trim().min(1).max(500),
   paymentGroupDecisions: z.array(z.object({
     paymentGroupId: z.uuid().nullable().optional(),
@@ -61,8 +62,22 @@ export const cancelPurchaseSchema = z.object({
   refundDate: z.coerce.date().optional(),
 });
 
+export const previewPurchaseCancellationSchema = cancelPurchaseSchema.omit({ idempotencyKey: true, previewToken: true });
+
 export const settleSupplierRefundSchema = z.object({
   idempotencyKey: z.uuid(),
   settledAt: z.coerce.date().optional(),
   refunds: z.array(supplierRefundLineSchema).min(1).max(10),
+});
+
+export const reconcileSupplierCreditSchema = z.object({
+  idempotencyKey: z.uuid(),
+  amount: z.coerce.number().finite().positive().max(9999999999.99),
+  status: z.enum(["REFUND_PENDING", "REFUND_RECEIVED"]),
+  settledAt: z.coerce.date().optional(),
+  method: z.enum(["CASH", "UPI", "BANK", "OTHER"]).optional(),
+  reference: z.string().trim().max(120).optional(),
+}).superRefine((input, ctx) => {
+  if (input.status === "REFUND_RECEIVED" && !input.method)
+    ctx.addIssue({ code: "custom", path: ["method"], message: "Select how the refund was received" });
 });

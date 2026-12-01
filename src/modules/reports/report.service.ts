@@ -3,6 +3,7 @@ import { purchaseCancellationBlockers } from "../purchases/purchase-eligibility.
 import { Prisma } from "../../../generated/prisma/client.js";
 import { env } from "../../config/env.js";
 import { ApiError } from "../../shared/errors.js";
+import { netSupplierCredit, supplierPurchaseSettlement } from "../payments/supplier-balance.js";
 const decimal = (value: any) => new Prisma.Decimal(value ?? 0);
 const sum = (values: any[]) =>
   values.reduce((acc, v) => acc.add(decimal(v)), decimal(0)).toFixed(2);
@@ -513,11 +514,9 @@ export async function supplierLedger(id: string) {
   let paid = decimal(0);
   let creditAppliedTotal = decimal(0);
   const purchases = supplier.purchases.map((purchase) => {
-    const purchasePaid = purchase.payments.reduce((value, payment) => {
-      const reversed = payment.reversals.reduce((total, row) => total.add(row.amount), decimal(0));
-      return value.add(Prisma.Decimal.max(decimal(0), payment.amount.sub(reversed)));
-    }, decimal(0));
-    const creditApplied = purchase.supplierCreditApplications.reduce((value, application) => application.reversals.length ? value : value.add(application.amount), decimal(0));
+    const settlement = supplierPurchaseSettlement(purchase);
+    const purchasePaid = settlement.paid;
+    const creditApplied = settlement.historicalCreditApplied;
     if (purchase.status === "POSTED") {
       billed = billed.add(purchase.totalAmount);
       paid = paid.add(purchasePaid);
@@ -547,7 +546,7 @@ export async function supplierLedger(id: string) {
       total: purchase.totalAmount.toFixed(2),
       paid: purchasePaid.toFixed(2),
       creditApplied: creditApplied.toFixed(2),
-      outstanding: purchase.status === "POSTED" ? Prisma.Decimal.max(decimal(0), purchase.totalAmount.sub(purchasePaid).sub(creditApplied)).toFixed(2) : "0.00",
+      outstanding: purchase.status === "POSTED" ? settlement.outstanding.toFixed(2) : "0.00",
       cancellationEligibility: { eligible: purchase.status === "POSTED" && blockers.length === 0, reasons: blockers.map((blocker) => blocker.reason), blockers },
       cancellation: purchase.cancellation ? {
         reason: purchase.cancellation.reason,
@@ -565,15 +564,15 @@ export async function supplierLedger(id: string) {
             date: settlement.settledAt,
             lines: settlement.lines.map((line) => ({ originalPaymentId: line.originalPaymentId, amount: line.amount.toFixed(2), method: line.method, reference: line.reference })),
           })),
-          allocations: purchase.payments.map((payment) => {
-            const allocationSettled = settledByPayment.get(payment.id) ?? decimal(0);
+          allocations: (refund.allocations ?? []).map((allocation) => {
+            const allocationSettled = settledByPayment.get(allocation.originalPaymentId) ?? decimal(0);
             return {
-              originalPaymentId: payment.id,
-              paidAmount: payment.amount.toFixed(2),
+              originalPaymentId: allocation.originalPaymentId,
+              paidAmount: allocation.amount.toFixed(2),
               settled: allocationSettled.toFixed(2),
-              pending: Prisma.Decimal.max(decimal(0), payment.amount.sub(allocationSettled)).toFixed(2),
-              method: payment.method,
-              receiptNumber: payment.receiptNumber,
+              pending: Prisma.Decimal.max(decimal(0), allocation.amount.sub(allocationSettled)).toFixed(2),
+              method: allocation.originalPayment.method,
+              receiptNumber: allocation.originalPayment.receiptNumber,
             };
           }),
         } : { amount: "0.00", settled: "0.00", pending: "0.00", status: refundStatus, settlements: [] },
@@ -591,6 +590,19 @@ export async function supplierLedger(id: string) {
       payments: purchase.payments.map((payment) => ({
         id: payment.id, paymentGroupId: payment.paymentGroupId, amount: payment.amount.toFixed(2), reversedAmount: payment.reversals.reduce((total, reversal) => total.add(reversal.amount), decimal(0)).toFixed(2), reversalHistory: payment.reversals.map((reversal) => ({ amount: reversal.amount.toFixed(2), reason: reversal.reason, date: reversal.createdAt })), transferDecisions: payment.transferDecisions.map((decision) => ({ wasTransferred: decision.wasTransferred, cancellationPurchaseId: decision.cancellation.purchaseId, decidedAt: decision.cancellation.cancelledAt })), method: payment.method, date: payment.paymentDate, receiptNumber: payment.receiptNumber,
       })),
+      reallocations: purchase.incomingPaymentReallocations.map((allocation) => ({
+        id: allocation.id,
+        sourcePurchaseId: allocation.sourcePurchaseId,
+        targetPurchaseId: allocation.targetPurchaseId,
+        originalPaymentId: allocation.originalPaymentId,
+        predecessorReallocationId: allocation.predecessorReallocationId,
+        amount: allocation.amount.toFixed(2),
+        reversedAmount: allocation.reversals.reduce((total, reversal) => total.add(reversal.amount), decimal(0)).toFixed(2),
+        date: allocation.originalPayment.paymentDate,
+        method: allocation.originalPayment.method,
+        paymentGroupId: allocation.originalPayment.paymentGroupId,
+        receiptNumber: allocation.originalPayment.receiptNumber,
+      })),
     };
   });
   const supplierRefunds = await reportModel.supplierRefunds(id);
@@ -601,13 +613,11 @@ export async function supplierLedger(id: string) {
       return sum.add(Prisma.Decimal.max(decimal(0), refund.amount.sub(settled)));
     }, decimal(0));
   const supplierCreditBalance = supplierCredits.reduce((total, credit) => {
-    const applied = credit.applications.reduce((applicationTotal, application) => application.reversals.length ? applicationTotal : applicationTotal.add(application.amount), decimal(0));
-    const reversed = credit.reversals.reduce((reversalTotal, reversal) => reversalTotal.add(reversal.amount), decimal(0));
-    return total.add(Prisma.Decimal.max(decimal(0), credit.amount.sub(applied).sub(reversed)));
+    return total.add(netSupplierCredit(credit));
   }, decimal(0));
   return {
     supplier: { id: supplier.id, name: supplier.name, phone: supplier.phone },
-    totals: { billed: billed.toFixed(2), paid: paid.toFixed(2), creditApplied: creditAppliedTotal.toFixed(2), outstanding: Prisma.Decimal.max(decimal(0), billed.sub(paid).sub(creditAppliedTotal)).toFixed(2), supplierCredit: supplierCreditBalance.toFixed(2), refundReceivable: refundReceivable.toFixed(2) },
+    totals: { billed: billed.toFixed(2), paid: paid.toFixed(2), creditApplied: creditAppliedTotal.toFixed(2), outstanding: billed.sub(paid).sub(creditAppliedTotal).toFixed(2), supplierCredit: supplierCreditBalance.toFixed(2), refundReceivable: refundReceivable.toFixed(2) },
     purchases,
   };
 }
@@ -715,19 +725,14 @@ export async function supplierOutstanding() {
       refundReceivable: decimal(0),
     };
     x.purchased = x.purchased.add(row.totalAmount);
-    x.paid = x.paid.add(sum(row.payments.map((payment) => {
-      const reversed = payment.reversals.reduce((total, reversal) => total.add(reversal.amount), decimal(0));
-      return Prisma.Decimal.max(decimal(0), payment.amount.sub(reversed));
-    })));
+    x.paid = x.paid.add(supplierPurchaseSettlement(row).paid);
     x.creditApplied = x.creditApplied.add(row.supplierCreditApplications.reduce((total, application) => application.reversals.length ? total : total.add(application.amount), decimal(0)));
     balances.set(supplier.id, x);
   }
   for (const credit of credits) {
     const supplier = credit.supplier;
     const x = balances.get(credit.supplierId) ?? { ...supplier, purchased: decimal(0), paid: decimal(0), creditApplied: decimal(0), supplierCredit: decimal(0), refundReceivable: decimal(0) };
-    const applied = credit.applications.reduce((total, application) => application.reversals.length ? total : total.add(application.amount), decimal(0));
-    const reversed = credit.reversals.reduce((reversalTotal, reversal) => reversalTotal.add(reversal.amount), decimal(0));
-    x.supplierCredit = (x.supplierCredit ?? decimal(0)).add(Prisma.Decimal.max(decimal(0), credit.amount.sub(applied).sub(reversed)));
+    x.supplierCredit = (x.supplierCredit ?? decimal(0)).add(netSupplierCredit(credit));
     balances.set(credit.supplierId, x);
   }
   for (const refund of refunds) {
@@ -739,7 +744,7 @@ export async function supplierOutstanding() {
   }
   return [...balances.values()].map((x) => ({
     ...x,
-    outstanding: Prisma.Decimal.max(0, x.purchased.sub(x.paid).sub(x.creditApplied ?? decimal(0))).toFixed(2),
+    outstanding: x.purchased.sub(x.paid).sub(x.creditApplied ?? decimal(0)).toFixed(2),
     supplierCredit: (x.supplierCredit ?? decimal(0)).toFixed(2),
     refundReceivable: x.refundReceivable.toFixed(2),
     purchased: x.purchased.toFixed(2),

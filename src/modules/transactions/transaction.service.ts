@@ -4,10 +4,10 @@ import { prisma } from "../../config/prisma.js";
 import { ApiError } from "../../shared/errors.js";
 import { calculateInvoice, calculateLine } from "../../shared/money.js";
 import { validateQuantity } from "../../shared/quantity.js";
-import { purchaseCancellationBlockers } from "../purchases/purchase-eligibility.js";
-import { applySupplierCredits } from "../payments/supplier-credit.service.js";
+import { calculatePurchaseCancellationPlan } from "../purchases/purchase-cancellation-allocation.js";
 import { createPurchaseInitialPayment } from "../payments/payment.service.js";
-import { CREDIT_BILL_CANCELLATION_TRANSACTION_TIMEOUT_MS, CREDIT_BILL_CANCELLATION_WINDOW_HOURS } from "../../config/env.js";
+import { netSupplierCredit, netSupplierPayment, netSupplierReallocation } from "../payments/supplier-balance.js";
+import { CREDIT_BILL_CANCELLATION_TRANSACTION_TIMEOUT_MS, CREDIT_BILL_CANCELLATION_WINDOW_HOURS, PURCHASE_CANCELLATION_PREVIEW_TRANSACTION_TIMEOUT_MS } from "../../config/env.js";
 import { synchronizeProductListingDefault } from "../products/product-default.js";
 
 const dec = (n: Prisma.Decimal | number | string) => new Prisma.Decimal(n);
@@ -450,7 +450,6 @@ export async function createPurchase(input: any, userId?: string) {
           notes: input.initialPayment.notes,
         });
       }
-      await applySupplierCredits(tx, purchase.supplierId);
       return tx.purchase.findUniqueOrThrow({ where: { id: purchase.id }, include: {
         items: { include: { product: { include: { unit: true } }, inventoryBatch: true } }, payments: { include: { reversals: true } },
         supplierCreditApplications: { include: { reversals: true } },
@@ -786,209 +785,226 @@ export async function settleCreditBillRefund(
   }
 }
 
-export async function cancelPurchase(id: string, input: any = { idempotencyKey: randomUUID(), reason: "Purchase cancelled", paymentGroupDecisions: [], refundNow: [], refundPending: [] }, userId?: string) {
-  return prisma.$transaction(
-    async (tx) => {
-      const priorCancellation = await tx.purchaseCancellation.findUnique({
-        where: { idempotencyKey: input.idempotencyKey },
-        include: { supplierRefund: { include: { settlements: { include: { lines: true } } } }, supplierCredits: { include: { applications: true } }, supplierCreditApplicationReversals: true },
-      });
-      if (priorCancellation) {
-        const priorPurchase = await tx.purchase.findUniqueOrThrow({ where: { id: priorCancellation.purchaseId } });
-        return { ...priorPurchase, status: "CANCELLED", cancellation: priorCancellation };
-      }
-      const purchase = await tx.purchase.findUnique({
-        where: { id },
-        include: {
-          items: { include: { product: { include: { unit: true } }, inventoryBatch: { include: { saleItems: { select: { id: true } }, stockMovements: { select: { id: true } } } } } },
-          payments: { include: { reversals: true, transferDecisions: true } },
-          supplierCreditApplications: { where: { reversals: { none: {} } } },
-          cancellation: true,
-        },
-      });
-      if (!purchase) throw new ApiError(404, "Purchase not found");
-      if (purchase.status === "CANCELLED")
-        throw new ApiError(409, "This purchase has already been cancelled");
-      if (purchase.status !== "POSTED")
-        throw new ApiError(409, "Only posted purchases can be cancelled");
-      const blockers = purchaseCancellationBlockers(purchase);
-      if (blockers.length)
-        throw new ApiError(409, `Cannot cancel purchase: ${blockers.map((entry: any) => `${entry.productName} ${entry.reason}`).join(" ")}`);
-
-      const reason = String(input.reason ?? "").trim();
-      if (!reason) throw new ApiError(400, "Cancellation reason is required");
-      const paymentGroups = new Map<string, { key: string; paymentGroupId: string | null; paymentIds: string[]; targetPayments: typeof purchase.payments }>();
-      for (const payment of purchase.payments) {
-        const key = payment.paymentGroupId ? `group:${payment.paymentGroupId}` : `payment:${payment.id}`;
-        const group = paymentGroups.get(key) ?? { key, paymentGroupId: payment.paymentGroupId, paymentIds: [], targetPayments: [] };
-        group.paymentIds.push(payment.id);
-        group.targetPayments.push(payment);
-        paymentGroups.set(key, group);
-      }
-      const decisionsInput = (input.paymentGroupDecisions ?? []) as Array<{ paymentGroupId?: string | null; paymentId?: string; wasTransferred: boolean }>;
-      const decisionByKey = new Map<string, boolean>();
-      for (const decision of decisionsInput) {
-        const key = decision.paymentGroupId ? `group:${decision.paymentGroupId}` : decision.paymentId ? `payment:${decision.paymentId}` : "";
-        if (!key || !paymentGroups.has(key) || decisionByKey.has(key))
-          throw new ApiError(400, "Choose whether each supplier payment was actually transferred");
-        decisionByKey.set(key, decision.wasTransferred);
-      }
-      if (decisionByKey.size !== paymentGroups.size)
-        throw new ApiError(400, "Confirm whether each supplier payment group was actually transferred");
-      const paymentGroupIds = [...new Set([...paymentGroups.values()].flatMap((group) => group.paymentGroupId ? [group.paymentGroupId] : []))];
-      const standalonePaymentIds = [...new Set([...paymentGroups.values()].flatMap((group) => group.paymentGroupId ? [] : group.paymentIds))];
-      const groupRows = purchase.payments.length ? await tx.supplierPayment.findMany({
-        where: { OR: [
-          ...(paymentGroupIds.length ? [{ paymentGroupId: { in: paymentGroupIds } }] : []),
-          ...(standalonePaymentIds.length ? [{ id: { in: standalonePaymentIds } }] : []),
-        ] },
-        include: { reversals: true, transferDecisions: true },
-      }) : [];
-      const groupRowsByKey = new Map<string, typeof groupRows>();
-      for (const payment of groupRows) {
-        const key = payment.paymentGroupId ? `group:${payment.paymentGroupId}` : `payment:${payment.id}`;
-        groupRowsByKey.set(key, [...(groupRowsByKey.get(key) ?? []), payment]);
-      }
-      for (const group of paymentGroups.values()) {
-        const rows = groupRowsByKey.get(group.key) ?? [];
-        if (!rows.some((row) => group.paymentIds.includes(row.id)) || rows.some((row) => row.supplierId !== purchase.supplierId))
-          throw new ApiError(409, "Supplier payment allocations changed; refresh and try again");
-        const existingDecisionValues = new Set(rows.flatMap((row) => row.transferDecisions.map((decision) => decision.wasTransferred)));
-        if (existingDecisionValues.size > 1 || (existingDecisionValues.size === 1 && !existingDecisionValues.has(decisionByKey.get(group.key)!)))
-          throw new ApiError(409, "This supplier payment group already has a different transfer decision");
-      }
-      const refundNow = input.refundNow ?? [];
-      const refundPending = input.refundPending ?? [];
-      const refundNowByPayment = new Map<string, Prisma.Decimal>();
-      const refundPendingByPayment = new Map<string, Prisma.Decimal>();
-      const addRefundLines = (lines: any[], target: Map<string, Prisma.Decimal>) => {
-        for (const line of lines) {
-          const payment = purchase.payments.find((row) => row.id === line.originalPaymentId);
-          if (!payment) throw new ApiError(400, "Each refund must link to an original payment on this purchase");
-          target.set(payment.id, (target.get(payment.id) ?? new Prisma.Decimal(0)).add(new Prisma.Decimal(line.amount)));
-        }
+export async function previewPurchaseCancellation(id: string, input: any) {
+  try {
+    return await prisma.$transaction(async (tx) => {
+      const plan = await calculatePurchaseCancellationPlan(tx, id, input);
+      const targetById = new Map(plan.targets.map((purchase) => [purchase.id, purchase]));
+      return {
+        previewToken: plan.previewToken,
+        purchaseId: id,
+        cancelledBillAmount: plan.purchase.totalAmount.toFixed(2),
+        transferredPaymentAmount: plan.transferredTotal.toFixed(2),
+        refundReceivedNow: plan.refundNowTotal.toFixed(2),
+        refundPending: plan.refundPendingTotal.toFixed(2),
+        reallocations: plan.reallocations.map((row) => ({
+          originalPaymentId: row.originalPaymentId,
+          predecessorReallocationId: row.predecessorReallocationId,
+          targetPurchaseId: row.targetPurchaseId,
+          targetPurchaseNumber: targetById.get(row.targetPurchaseId)?.supplierInvoiceNumber || targetById.get(row.targetPurchaseId)?.purchaseNumber,
+          amount: row.amount.toFixed(2),
+        })),
       };
-      addRefundLines(refundNow, refundNowByPayment);
-      addRefundLines(refundPending, refundPendingByPayment);
-      const refundNowTotal = refundNow.reduce((sum: Prisma.Decimal, refund: any) => sum.add(new Prisma.Decimal(refund.amount)), new Prisma.Decimal(0));
-      const refundPendingTotal = refundPending.reduce((sum: Prisma.Decimal, refund: any) => sum.add(new Prisma.Decimal(refund.amount)), new Prisma.Decimal(0));
-      const netPaymentById = new Map(purchase.payments.map((payment) => [payment.id, Prisma.Decimal.max(new Prisma.Decimal(0), payment.amount.sub(payment.reversals.reduce((sum, reversal) => sum.add(reversal.amount), new Prisma.Decimal(0))))]));
-      const paidAmount = [...netPaymentById.values()].reduce((sum, value) => sum.add(value), new Prisma.Decimal(0));
-      for (const payment of purchase.payments) {
-        const refundAmount = (refundNowByPayment.get(payment.id) ?? new Prisma.Decimal(0)).add(refundPendingByPayment.get(payment.id) ?? new Prisma.Decimal(0));
-        const groupKey = payment.paymentGroupId ? `group:${payment.paymentGroupId}` : `payment:${payment.id}`;
-        if (refundAmount.gt(0) && !decisionByKey.get(groupKey))
-          throw new ApiError(400, "A refund can only be recorded when that payment was actually transferred");
-        if (refundAmount.gt(netPaymentById.get(payment.id) ?? new Prisma.Decimal(0)))
-          throw new ApiError(400, "Refund amounts cannot exceed the original payment allocation");
+    }, {
+      isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+      timeout: PURCHASE_CANCELLATION_PREVIEW_TRANSACTION_TIMEOUT_MS,
+    });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2028")
+      throw new ApiError(503, "Purchase cancellation preview timed out. No records were changed; refresh the ledger and try again.");
+    throw error;
+  }
+}
+
+export async function cancelPurchase(id: string, input: any = {}, userId?: string) {
+  if (!input.idempotencyKey || !input.previewToken) throw new ApiError(400, "Review the server-calculated cancellation summary before confirming");
+  return prisma.$transaction(async (tx) => {
+    const prior = await tx.purchaseCancellation.findUnique({
+      where: { idempotencyKey: input.idempotencyKey },
+      include: { supplierRefund: { include: { settlements: { include: { lines: true } }, allocations: true } }, paymentReallocations: true, paymentReallocationReversals: true, paymentReversals: true },
+    });
+    if (prior) {
+      const priorPurchase = await tx.purchase.findUniqueOrThrow({ where: { id: prior.purchaseId } });
+      return { ...priorPurchase, status: "CANCELLED", cancellation: prior };
+    }
+    const plan = await calculatePurchaseCancellationPlan(tx, id, input);
+    if (input.previewToken !== plan.previewToken) throw new ApiError(409, "Payment allocations changed. Review the updated cancellation summary before confirming again.");
+    const reason = String(input.reason).trim();
+    const paymentGroups = plan.paymentGroups;
+    const groupRowsByKey = plan.groupRowsByKey;
+    const decisionByKey = plan.decisionByKey;
+    const untransferredPurchaseIds = [...new Set([...paymentGroups.values()]
+      .filter((group) => !decisionByKey.get(group.key))
+      .flatMap((group) => (groupRowsByKey.get(group.key) ?? []).map((payment) => payment.purchaseId).filter((purchaseId): purchaseId is string => Boolean(purchaseId))))]
+      .filter((purchaseId) => purchaseId !== id);
+    const affectedIds = [...new Set([id, ...untransferredPurchaseIds, ...plan.reallocations.map((row) => row.targetPurchaseId)])].sort();
+    for (const purchaseId of affectedIds) {
+      const locked = await tx.purchase.updateMany({ where: { id: purchaseId, status: "POSTED" }, data: { updatedAt: new Date() } });
+      if (locked.count !== 1) throw new ApiError(409, "A purchase changed while cancellation was being processed; review the updated summary");
+    }
+    const changed = await tx.purchase.updateMany({ where: { id, status: "POSTED" }, data: { status: "CANCELLED" } });
+    if (changed.count !== 1) throw new ApiError(409, "Purchase status changed while cancellation was being processed");
+    const cancellation = await tx.purchaseCancellation.create({ data: {
+      idempotencyKey: input.idempotencyKey, purchaseId: id, reason, cancellationMode: "LEDGER_ONLY", cancelledById: userId,
+    } });
+    const transferDecisionRows = [...paymentGroups.values()].flatMap((group) => (groupRowsByKey.get(group.key) ?? []).map((payment) => ({
+      cancellationId: cancellation.id, originalPaymentId: payment.id, paymentGroupId: payment.paymentGroupId, wasTransferred: decisionByKey.get(group.key)!,
+    })));
+    if (transferDecisionRows.length) await tx.supplierPaymentTransferDecision.createMany({ data: transferDecisionRows, skipDuplicates: true });
+    const paymentReversalRows: Array<{ cancellationId: string; originalPaymentId: string; amount: Prisma.Decimal; reason: string }> = [];
+    for (const group of paymentGroups.values()) {
+      const rows = decisionByKey.get(group.key) ? group.targetPayments : groupRowsByKey.get(group.key) ?? [];
+      for (const payment of rows) {
+        const net = netSupplierPayment(payment);
+        if (net.gt(0)) paymentReversalRows.push({ cancellationId: cancellation.id, originalPaymentId: payment.id, amount: net, reason });
       }
-      if (refundNowTotal.add(refundPendingTotal).gt(paidAmount))
-        throw new ApiError(400, "Refund amounts cannot exceed the payment allocated to this purchase");
-      const untransferredPurchaseIds = [...new Set([...paymentGroups.values()]
-        .filter((group) => !decisionByKey.get(group.key))
-        .flatMap((group) => (groupRowsByKey.get(group.key) ?? []).map((payment) => payment.purchaseId).filter((purchaseId): purchaseId is string => Boolean(purchaseId))))]
-        .filter((purchaseId) => purchaseId !== id)
-        .sort();
-      for (const affectedPurchaseId of untransferredPurchaseIds) {
-        const affectedPurchase = await tx.purchase.findUnique({ where: { id: affectedPurchaseId }, select: { status: true } });
-        if (affectedPurchase?.status !== "POSTED") continue;
-        const locked = await tx.purchase.updateMany({ where: { id: affectedPurchaseId, status: "POSTED" }, data: { updatedAt: new Date() } });
-        if (locked.count !== 1)
-          throw new ApiError(409, "A purchase in this payment group changed; refresh and try again");
-      }
-      const changedPurchase = await tx.purchase.updateMany({
-        where: { id, status: "POSTED" },
-        data: { status: "CANCELLED" },
-      });
-      if (changedPurchase.count !== 1)
-        throw new ApiError(409, "Purchase status changed while cancellation was being processed");
-      const cancellation = await tx.purchaseCancellation.create({
+    }
+    if (paymentReversalRows.length) await tx.supplierPaymentReversal.createMany({ data: paymentReversalRows, skipDuplicates: true });
+    const reallocationReversalRows = plan.purchase.incomingPaymentReallocations.flatMap((row) => {
+      const net = netSupplierReallocation(row);
+      return net.gt(0) ? [{ cancellationId: cancellation.id, reallocationId: row.id, amount: net, reason }] : [];
+    });
+    if (reallocationReversalRows.length) await tx.supplierPaymentReallocationReversal.createMany({ data: reallocationReversalRows });
+    if (plan.purchase.supplierCreditApplications.length) await tx.supplierCreditApplicationReversal.createMany({
+      data: plan.purchase.supplierCreditApplications.map((application) => ({ cancellationId: cancellation.id, applicationId: application.id, amount: application.amount })),
+    });
+    if (plan.reallocations.length) await tx.supplierPaymentReallocation.createMany({
+      data: plan.reallocations.map((row) => ({ idempotencyKey: randomUUID(), cancellationId: cancellation.id, originalPaymentId: row.originalPaymentId, sourcePurchaseId: id, targetPurchaseId: row.targetPurchaseId, predecessorReallocationId: row.predecessorReallocationId, amount: row.amount })),
+    });
+    const refundAllocationByPayment = new Map<string, Prisma.Decimal>();
+    for (const [paymentId, amount] of plan.refundNowByPayment) refundAllocationByPayment.set(paymentId, amount);
+    for (const [paymentId, amount] of plan.refundPendingByPaymentFinal) refundAllocationByPayment.set(paymentId, (refundAllocationByPayment.get(paymentId) ?? new Prisma.Decimal(0)).add(amount));
+    const refundTotal = plan.refundNowTotal.add(plan.refundPendingTotal);
+    if (refundTotal.gt(0)) await tx.supplierRefund.create({ data: {
+      cancellationId: cancellation.id,
+      amount: refundTotal,
+      allocations: { create: [...refundAllocationByPayment].filter(([, amount]) => amount.gt(0)).map(([originalPaymentId, amount]) => ({ originalPaymentId, amount })) },
+      settlements: plan.refundNowTotal.gt(0) ? { create: [{
+        idempotencyKey: input.idempotencyKey, createdById: userId, settledAt: input.refundDate ?? new Date(),
+        lines: { create: plan.refundNow.map((line: any) => ({ originalPaymentId: line.originalPaymentId, amount: new Prisma.Decimal(line.amount), method: line.method, reference: line.reference?.trim() || null })) },
+      }] } : undefined,
+    } });
+    const finalCancellation = await tx.purchaseCancellation.findUniqueOrThrow({ where: { id: cancellation.id }, include: {
+      paymentReversals: true, paymentReallocations: true, paymentReallocationReversals: true,
+      supplierRefund: { include: { settlements: { include: { lines: true } }, allocations: { include: { originalPayment: true } } } },
+      supplierCreditApplicationReversals: true,
+    } });
+    const responsePurchase = await tx.purchase.findUniqueOrThrow({ where: { id }, include: {
+      items: { include: { product: { include: { unit: true } }, inventoryBatch: true } },
+      payments: { include: { reversals: true } },
+      incomingPaymentReallocations: { include: { originalPayment: true, reversals: true } },
+      supplierCreditApplications: { include: { reversals: true } },
+    } });
+    const targetById = new Map(plan.targets.map((purchase) => [purchase.id, purchase]));
+    return {
+      ...responsePurchase, status: "CANCELLED", supplierCreditApplications: [], cancellation: finalCancellation,
+      reallocationSummary: plan.reallocations.map((row) => ({ ...row, amount: row.amount.toFixed(2), targetPurchaseNumber: targetById.get(row.targetPurchaseId)?.supplierInvoiceNumber || targetById.get(row.targetPurchaseId)?.purchaseNumber })),
+      refundSummary: { receivedNow: plan.refundNowTotal.toFixed(2), pending: plan.refundPendingTotal.toFixed(2) },
+    };
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 15_000 });
+}
+
+export async function reconcileLegacySupplierCredit(creditId: string, input: any, userId: string) {
+  return prisma.$transaction(async (tx) => {
+    const prior = await tx.supplierCreditReconciliation.findUnique({ where: { idempotencyKey: input.idempotencyKey } });
+    if (prior) {
+      if (prior.creditId !== creditId) throw new ApiError(409, "This reconciliation request key was already used for a different legacy balance");
+      return { id: prior.id, amount: prior.amount.toFixed(2), status: prior.status, replayed: true };
+    }
+    const credit = await tx.supplierCredit.findUnique({
+      where: { id: creditId },
+      include: {
+        applications: { select: { amount: true, reversals: { select: { id: true } } } },
+        reversals: { select: { amount: true } },
+        reconciliations: { select: { amount: true } },
+        cancellation: { include: { supplierRefund: { include: { allocations: true } } } },
+        sourcePayment: { include: {
+          reversals: { select: { amount: true } },
+          transferDecisions: { select: { cancellationId: true, wasTransferred: true } },
+          refundAllocations: { select: { amount: true } },
+          reallocations: { select: { amount: true, reversals: { select: { amount: true } } } },
+          supplierCredits: { include: { applications: { select: { amount: true, reversals: { select: { id: true } } } }, reversals: { select: { amount: true } }, reconciliations: { select: { amount: true } } } },
+        } },
+      },
+    });
+    if (!credit) throw new ApiError(404, "Legacy supplier credit not found");
+    const locked = await tx.supplier.updateMany({ where: { id: credit.supplierId }, data: { updatedAt: new Date() } });
+    if (locked.count !== 1) throw new ApiError(404, "Supplier not found");
+    const available = netSupplierCredit(credit);
+    const amount = new Prisma.Decimal(input.amount);
+    if (amount.lte(0) || amount.gt(available)) throw new ApiError(409, "The requested reconciliation exceeds the unresolved legacy balance. Refresh and try again.");
+    if (!credit.sourcePayment.transferDecisions.some((decision) => decision.cancellationId === credit.cancellationId && decision.wasTransferred) || !netSupplierPayment(credit.sourcePayment).isZero())
+      throw new ApiError(409, "This legacy balance has no confirmed transferred payment allocation. Review the original cancellation before reconciling it.");
+    const sourceRefunds = credit.sourcePayment.refundAllocations.reduce((sum, row) => sum.add(row.amount), new Prisma.Decimal(0));
+    const activeSourceReallocations = credit.sourcePayment.reallocations.reduce((sum, row) => {
+      return sum.add(netSupplierReallocation(row));
+    }, new Prisma.Decimal(0));
+    const remainingSourceCredits = credit.sourcePayment.supplierCredits.reduce((sum, row) => sum.add(netSupplierCredit(row)), new Prisma.Decimal(0));
+    if (sourceRefunds.add(activeSourceReallocations).add(remainingSourceCredits).gt(credit.sourcePayment.amount))
+      throw new ApiError(409, "This legacy balance cannot be reconciled because its source payment is already fully allocated or refunded. Review the payment history first.");
+
+    const cancellation = credit.cancellation;
+    const existingRefund = cancellation.supplierRefund;
+    const refund = existingRefund
+      ? await tx.supplierRefund.update({ where: { id: existingRefund.id }, data: { amount: { increment: amount } } })
+      : await tx.supplierRefund.create({ data: { cancellationId: cancellation.id, amount } });
+    const allocation = await tx.supplierRefundAllocation.findUnique({ where: { refundId_originalPaymentId: { refundId: refund.id, originalPaymentId: credit.sourcePaymentId } } });
+    if (allocation) await tx.supplierRefundAllocation.update({ where: { id: allocation.id }, data: { amount: { increment: amount } } });
+    else await tx.supplierRefundAllocation.create({ data: { refundId: refund.id, originalPaymentId: credit.sourcePaymentId, amount } });
+    let settlementId: string | null = null;
+    if (input.status === "REFUND_RECEIVED") {
+      const settlement = await tx.supplierRefundSettlement.create({
         data: {
           idempotencyKey: input.idempotencyKey,
-          purchaseId: purchase.id,
-          reason,
-          cancellationMode: "LEDGER_ONLY",
-          cancelledById: userId,
+          refundId: refund.id,
+          createdById: userId,
+          settledAt: input.settledAt ?? new Date(),
+          lines: { create: [{ originalPaymentId: credit.sourcePaymentId, amount, method: input.method, reference: input.reference?.trim() || null }] },
         },
-        include: { paymentReversals: true },
       });
-      const transferDecisionRows = [...paymentGroups.values()].flatMap((group) => (groupRowsByKey.get(group.key) ?? []).map((payment) => ({
-        cancellationId: cancellation.id,
-        originalPaymentId: payment.id,
-        paymentGroupId: payment.paymentGroupId,
-        wasTransferred: decisionByKey.get(group.key)!,
-      })));
-      if (transferDecisionRows.length)
-        await tx.supplierPaymentTransferDecision.createMany({ data: transferDecisionRows, skipDuplicates: true });
+      settlementId = settlement.id;
+    }
+    const reconciliation = await tx.supplierCreditReconciliation.create({ data: {
+      idempotencyKey: input.idempotencyKey, creditId: credit.id, refundId: refund.id, amount,
+      status: input.status, createdById: userId,
+    } });
+    return { id: reconciliation.id, amount: amount.toFixed(2), status: reconciliation.status, settlementId, pendingAmount: input.status === "REFUND_PENDING" ? amount.toFixed(2) : "0.00", replayed: false };
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 15_000 });
+}
 
-      const paymentReversalRows: Array<{ cancellationId: string; originalPaymentId: string; amount: Prisma.Decimal; reason: string }> = [];
-      for (const group of paymentGroups.values()) {
-        const wasTransferred = decisionByKey.get(group.key)!;
-        const rows = wasTransferred ? group.targetPayments : groupRowsByKey.get(group.key) ?? [];
-        for (const payment of rows) {
-          const reversed = payment.reversals.reduce((sum, reversal) => sum.add(reversal.amount), new Prisma.Decimal(0));
-          const remaining = Prisma.Decimal.max(new Prisma.Decimal(0), payment.amount.sub(reversed));
-          if (remaining.gt(0)) paymentReversalRows.push({ cancellationId: cancellation.id, originalPaymentId: payment.id, amount: remaining, reason });
-        }
-      }
-      if (paymentReversalRows.length)
-        await tx.supplierPaymentReversal.createMany({ data: paymentReversalRows, skipDuplicates: true });
-      if (purchase.supplierCreditApplications.length) {
-        await tx.supplierCreditApplicationReversal.createMany({
-          data: purchase.supplierCreditApplications.map((application) => ({
-            cancellationId: cancellation.id,
-            applicationId: application.id,
-            amount: application.amount,
-          })),
-        });
-      }
-      if (refundNowTotal.add(refundPendingTotal).gt(0)) {
-        await tx.supplierRefund.create({
-          data: {
-            cancellationId: cancellation.id,
-            amount: refundNowTotal.add(refundPendingTotal),
-            settlements: refundNowTotal.gt(0) ? {
-              create: [{
-                idempotencyKey: input.idempotencyKey,
-                createdById: userId,
-                settledAt: input.refundDate ?? new Date(),
-                lines: { create: refundNow.map((refund: any) => ({ originalPaymentId: refund.originalPaymentId, amount: new Prisma.Decimal(refund.amount), method: refund.method, reference: refund.reference?.trim() || null })) },
-              }],
-            } : undefined,
-          },
-        });
-      }
-      for (const payment of purchase.payments) {
-        const groupKey = payment.paymentGroupId ? `group:${payment.paymentGroupId}` : `payment:${payment.id}`;
-        if (!decisionByKey.get(groupKey)) continue;
-        const refundedNow = refundNowByPayment.get(payment.id) ?? new Prisma.Decimal(0);
-        const refundPendingAmount = refundPendingByPayment.get(payment.id) ?? new Prisma.Decimal(0);
-        const retained = (netPaymentById.get(payment.id) ?? new Prisma.Decimal(0)).sub(refundedNow).sub(refundPendingAmount);
-        if (retained.gt(0)) {
-          await tx.supplierCredit.create({
-            data: {
-              supplierId: purchase.supplierId,
-              cancellationId: cancellation.id,
-              sourcePaymentId: payment.id,
-              amount: retained,
-            },
-          });
-        }
-      }
-      await applySupplierCredits(tx, purchase.supplierId);
-      const finalCancellation = await tx.purchaseCancellation.findUniqueOrThrow({
-        where: { id: cancellation.id },
-        include: {
-          paymentReversals: true,
-          supplierRefund: { include: { settlements: { include: { lines: true } } } },
-          supplierCredits: { include: { applications: true } },
-          supplierCreditApplicationReversals: true,
-        },
-      });
-      return { ...purchase, status: "CANCELLED", supplierCreditApplications: [], cancellation: finalCancellation };
+export async function listLegacySupplierCredits(supplierId: string) {
+  const credits = await prisma.supplierCredit.findMany({
+    where: { supplierId },
+    include: {
+      applications: { select: { amount: true, reversals: { select: { id: true } } } },
+      reversals: { select: { amount: true } },
+      reconciliations: { select: { id: true, amount: true, status: true, createdAt: true } },
+      sourcePayment: { select: { id: true, amount: true, method: true, paymentDate: true, receiptNumber: true } },
+      cancellation: { include: {
+        purchase: { select: { id: true, purchaseNumber: true, supplierInvoiceNumber: true, purchaseDate: true } },
+        supplierRefund: { include: { settlements: { include: { lines: true } } } },
+      } },
     },
-    { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 15_000 },
-  );
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+  });
+  return credits.flatMap((credit) => {
+    const applied = credit.applications.reduce((sum, row) => row.reversals.length ? sum : sum.add(row.amount), new Prisma.Decimal(0));
+    const reversed = credit.reversals.reduce((sum, row) => sum.add(row.amount), new Prisma.Decimal(0));
+    const reconciled = credit.reconciliations.reduce((sum, row) => sum.add(row.amount), new Prisma.Decimal(0));
+    const unresolved = netSupplierCredit(credit);
+    if (unresolved.isZero()) return [];
+    const refund = credit.cancellation.supplierRefund;
+    const refundSettled = refund?.settlements.flatMap((row) => row.lines).reduce((sum, line) => sum.add(line.amount), new Prisma.Decimal(0)) ?? new Prisma.Decimal(0);
+    return [{
+      id: credit.id, supplierId: credit.supplierId, amount: credit.amount.toFixed(2),
+      applied: applied.toFixed(2), reversed: reversed.toFixed(2), reconciled: reconciled.toFixed(2),
+      unresolved: unresolved.toFixed(2), createdAt: credit.createdAt,
+      purchase: { id: credit.cancellation.purchase.id, purchaseNumber: credit.cancellation.purchase.supplierInvoiceNumber || credit.cancellation.purchase.purchaseNumber, date: credit.cancellation.purchase.purchaseDate },
+      sourcePayment: { id: credit.sourcePayment.id, amount: credit.sourcePayment.amount.toFixed(2), method: credit.sourcePayment.method, date: credit.sourcePayment.paymentDate, receiptNumber: credit.sourcePayment.receiptNumber },
+      refund: refund ? { id: refund.id, amount: refund.amount.toFixed(2), settled: refundSettled.toFixed(2), pending: Prisma.Decimal.max(0, refund.amount.sub(refundSettled)).toFixed(2) } : null,
+      reconciliations: credit.reconciliations.map((row) => ({ id: row.id, amount: row.amount.toFixed(2), status: row.status, date: row.createdAt })),
+    }];
+  });
 }
 
 export async function settleSupplierRefund(purchaseId: string, input: any, userId?: string) {
@@ -997,7 +1013,7 @@ export async function settleSupplierRefund(purchaseId: string, input: any, userI
     if (prior) return { id: prior.id, replayed: true };
     const purchase = await tx.purchase.findUnique({
       where: { id: purchaseId },
-      include: { cancellation: { include: { paymentReversals: true, supplierRefund: { include: { settlements: { include: { lines: true } } } } } } },
+      include: { cancellation: { include: { supplierRefund: { include: { allocations: true, settlements: { include: { lines: true } } } } } } },
     });
     const refund = purchase?.cancellation?.supplierRefund;
     if (!purchase || purchase.status !== "CANCELLED" || !refund)
@@ -1014,11 +1030,11 @@ export async function settleSupplierRefund(purchaseId: string, input: any, userI
     }
     const allocationRequested = new Map<string, Prisma.Decimal>();
     for (const line of lines) {
-      const originalPayment = purchase.cancellation!.paymentReversals.find((row) => row.originalPaymentId === line.originalPaymentId);
-      if (!originalPayment) throw new ApiError(400, "Each refund line must link to an original payment allocation on this purchase");
+      const refundAllocation = refund.allocations.find((row) => row.originalPaymentId === line.originalPaymentId);
+      if (!refundAllocation) throw new ApiError(400, "Each refund line must link to an original transferred payment allocation");
       const requested = (allocationRequested.get(line.originalPaymentId) ?? new Prisma.Decimal(0)).add(new Prisma.Decimal(line.amount));
       const alreadySettled = allocationSettled.get(line.originalPaymentId) ?? new Prisma.Decimal(0);
-      if (alreadySettled.add(requested).gt(originalPayment.amount))
+      if (alreadySettled.add(requested).gt(refundAllocation.amount))
         throw new ApiError(400, "Refund settlement cannot exceed the remaining amount for its original payment allocation");
       allocationRequested.set(line.originalPaymentId, requested);
     }

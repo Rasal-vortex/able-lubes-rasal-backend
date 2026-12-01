@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { prisma } from "../../config/prisma.js";
 import { ApiError } from "../../shared/errors.js";
 import { paymentModel } from "./payment.model.js";
+import { supplierPurchaseSettlement } from "./supplier-balance.js";
 import { paymentSerializer } from "./payment.serializer.js";
 const amount = (value: Prisma.Decimal | number | string) => new Prisma.Decimal(value);
 
@@ -126,9 +127,15 @@ export async function createPurchaseInitialPayment(
   });
   if (!purchase || purchase.status !== "POSTED") throw new ApiError(409, "The new purchase is not available for payment");
   if (purchase.supplierId !== input.supplierId) throw new ApiError(400, "Payment supplier must match the purchase supplier");
-  const existing = await tx.supplierPayment.aggregate({ where: { purchaseId: purchase.id }, _sum: { amount: true } });
-  const alreadyPaid = existing._sum.amount ?? amount(0);
-  if (input.amount.lte(0) || input.amount.gt(purchase.totalAmount.sub(alreadyPaid)))
+  const settlement = supplierPurchaseSettlement(await tx.purchase.findUniqueOrThrow({
+    where: { id: purchase.id },
+    include: {
+      payments: { select: { amount: true, reversals: { select: { amount: true } } } },
+      incomingPaymentReallocations: { select: { amount: true, reversals: { select: { amount: true } } } },
+      supplierCreditApplications: { select: { amount: true, reversals: { select: { id: true } } } },
+    },
+  }));
+  if (input.amount.lte(0) || input.amount.gt(settlement.outstanding))
     throw new ApiError(400, "Initial payment cannot exceed the purchase's remaining balance");
   return paymentModel.createSupplierPayment({
     supplierId: purchase.supplierId,
@@ -205,23 +212,13 @@ export async function recordSupplierPayment(input: any) {
         orderBy: [{ purchaseDate: "asc" }, { createdAt: "asc" }, { id: "asc" }],
         include: {
           payments: { select: { amount: true, reversals: { select: { amount: true } } } },
+          incomingPaymentReallocations: { select: { amount: true, reversals: { select: { amount: true } } } },
           supplierCreditApplications: { select: { amount: true, reversals: { select: { id: true } } } },
         },
       });
       const outstandingByPurchase = new Map<string, Prisma.Decimal>();
       for (const purchase of purchases) {
-        const alreadyPaid = purchase.payments.reduce(
-          (total, payment) => total.add(Prisma.Decimal.max(amount(0), payment.amount.sub(payment.reversals.reduce((reversed, row) => reversed.add(row.amount), amount(0))))),
-          amount(0),
-        );
-        const creditApplied = purchase.supplierCreditApplications.reduce(
-          (total, application) => application.reversals.length ? total : total.add(application.amount),
-          amount(0),
-        );
-        outstandingByPurchase.set(
-          purchase.id,
-          Prisma.Decimal.max(amount(0), purchase.totalAmount.sub(alreadyPaid).sub(creditApplied)),
-        );
+        outstandingByPurchase.set(purchase.id, supplierPurchaseSettlement(purchase).outstanding);
       }
       const allocations: Array<{
         purchaseId: string;
