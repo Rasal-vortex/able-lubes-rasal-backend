@@ -7,6 +7,7 @@ import { validateQuantity } from "../../shared/quantity.js";
 import { Prisma } from "../../../generated/prisma/client.js";
 import { createHash } from "node:crypto";
 import { synchronizeProductListingDefault } from "./product-default.js";
+import { PRODUCT_CREATION_TRANSACTION_TIMEOUT_MS } from "../../config/env.js";
 
 const stableValue = (value: any): any => {
   if (Array.isArray(value)) return value.map(stableValue);
@@ -52,8 +53,8 @@ export async function getProduct(id: string) {
 
 export async function createProduct(data: any, userId: string) {
   const { qty = 0, batches, ...product } = data;
-  return productSerializer(
-    await prisma.$transaction(async (tx) => {
+  try {
+    const createdProduct = await prisma.$transaction(async (tx) => {
       const [brand, unit] = await Promise.all([
         tx.brand.findFirst({
           where: { id: product.brandId, active: true },
@@ -61,14 +62,11 @@ export async function createProduct(data: any, userId: string) {
         }),
         tx.unit.findFirst({
           where: { id: product.unitId, active: true },
-          select: { id: true },
+          select: { id: true, name: true, allowsDecimals: true },
         }),
       ]);
       if (!brand) throw new ApiError(400, "Brand is missing or inactive");
       if (!unit) throw new ApiError(400, "Unit is missing or inactive");
-      const quantityUnit = await tx.unit.findUniqueOrThrow({
-        where: { id: unit.id },
-      });
       const batchInputs = batches ?? (Number(qty) > 0 ? [{
         quantity: qty,
         purchaseRate: product.purchaseRate,
@@ -76,7 +74,7 @@ export async function createProduct(data: any, userId: string) {
         mrp: product.mrp ?? null,
         isDefaultSellingRate: true,
       }] : []);
-      for (const batch of batchInputs) validateQuantity(batch.quantity, quantityUnit);
+      for (const batch of batchInputs) validateQuantity(batch.quantity, unit);
       const totalQuantity = batchInputs.reduce((total: Prisma.Decimal, batch: any) => total.add(new Prisma.Decimal(batch.quantity)), new Prisma.Decimal(0));
       const defaultBatch = batchInputs.find((batch: any) => batch.isDefaultSellingRate);
       if (batches && (!defaultBatch || batchInputs.filter((batch: any) => batch.isDefaultSellingRate).length !== 1)) {
@@ -138,8 +136,17 @@ export async function createProduct(data: any, userId: string) {
           },
         },
       });
-    }),
-  );
+    }, { timeout: PRODUCT_CREATION_TRANSACTION_TIMEOUT_MS });
+    return productSerializer(createdProduct);
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2028") {
+      throw new ApiError(
+        503,
+        "Product creation took too long. Check the product list before submitting again.",
+      );
+    }
+    throw error;
+  }
 }
 
 export async function updateProduct(id: string, data: any, userId?: string, userRole = "STAFF") {

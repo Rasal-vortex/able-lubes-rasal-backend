@@ -15,6 +15,7 @@ export const productSerializer = (p: any) => {
     unitName: p?.unit?.name,
     unitSymbol: p?.unit?.symbol ?? null,
     unitAllowsDecimals: p?.unit?.allowsDecimals,
+    unitMeasurementType: p?.unit?.measurementType ?? "QUANTITY",
     batches: batches.map((batch: any) => ({
       id: batch.id,
       label: batch.label,

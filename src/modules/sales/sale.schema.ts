@@ -32,14 +32,14 @@ const saleLineSchema = z.object({
     ),
   unitSellingPrice: z.coerce.number().finite().min(0).max(9999999999.99).optional(),
   displayQuantity: z.coerce.number().finite().int().positive().max(999999999).optional(),
-  displayUnitName: z.literal("Gram").optional(),
-  displayUnitSymbol: z.literal("g").optional(),
+  displayUnitName: z.enum(["Gram", "Millilitre"]).optional(),
+  displayUnitSymbol: z.enum(["g", "ml"]).optional(),
   discountAmount: z.coerce.number().finite().min(0).default(0),
 }).refine((line) => {
   const anyDisplayField = line.displayQuantity !== undefined || line.displayUnitName !== undefined || line.displayUnitSymbol !== undefined;
   const allDisplayFields = line.displayQuantity !== undefined && line.displayUnitName !== undefined && line.displayUnitSymbol !== undefined;
   return !anyDisplayField || allDisplayFields;
-}, { message: "Gram display quantity and unit must be provided together", path: ["displayQuantity"] });
+}, { message: "Display quantity and unit must be provided together", path: ["displayQuantity"] });
 export const createSaleSchema = z
   .object({
     idempotencyKey: z.uuid(),

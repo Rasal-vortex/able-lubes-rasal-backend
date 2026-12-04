@@ -11,7 +11,9 @@ export const unitSchema = z
   .object({
     name: z.string().trim().min(1).max(100),
     symbol: z.string().trim().max(5).optional().nullable(),
-    allowsDecimals: z.boolean().default(false),
+    measurementType: z.enum(["QUANTITY", "WEIGHT", "LIQUID"]).default("QUANTITY"),
+    // Retained for API compatibility. The regular unit editor no longer exposes this setting.
+    allowsDecimals: z.boolean().optional(),
   })
   .strict();
 export const unitUpdateSchema = unitSchema.partial();

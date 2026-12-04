@@ -88,6 +88,13 @@ function serializeSale(sale: any) {
         saleItemId: row.saleItemId,
         productName: row.saleItem.product.name,
         quantity: row.quantity.toString(),
+        displayQuantity: row.saleItem.displayQuantity == null || row.saleItem.quantity.isZero()
+          ? null
+          : row.quantity.mul(row.saleItem.displayQuantity).div(row.saleItem.quantity).toDecimalPlaces(0, Prisma.Decimal.ROUND_HALF_UP).toString(),
+        displayUnitName: row.saleItem.displayUnitNameSnapshot,
+        displayUnitSymbol: row.saleItem.displayUnitSymbolSnapshot,
+        unitName: row.saleItem.unitNameSnapshot,
+        unitSymbol: row.saleItem.unitSymbolSnapshot,
         amount: row.amount.toString(),
         costAmount: row.costAmount.toString(),
       })),

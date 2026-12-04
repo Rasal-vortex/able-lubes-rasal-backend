@@ -1,13 +1,13 @@
 export const canonicalUnits = [
-  { name: "Bottle", symbol: "btl", allowsDecimals: false },
-  { name: "Can", symbol: "can", allowsDecimals: false },
-  { name: "Pouch", symbol: "pch", allowsDecimals: false },
-  { name: "Drum", symbol: "drm", allowsDecimals: false },
-  { name: "Bucket", symbol: "bkt", allowsDecimals: false },
-  { name: "Piece", symbol: "pc", allowsDecimals: false },
-  { name: "Box", symbol: "box", allowsDecimals: false },
-  { name: "Litre", symbol: "L", allowsDecimals: true },
-  { name: "Kilogram", symbol: "kg", allowsDecimals: true },
+  { name: "Bottle", symbol: "btl", allowsDecimals: false, measurementType: "QUANTITY" },
+  { name: "Can", symbol: "can", allowsDecimals: false, measurementType: "QUANTITY" },
+  { name: "Pouch", symbol: "pch", allowsDecimals: false, measurementType: "QUANTITY" },
+  { name: "Drum", symbol: "drm", allowsDecimals: false, measurementType: "QUANTITY" },
+  { name: "Bucket", symbol: "bkt", allowsDecimals: false, measurementType: "QUANTITY" },
+  { name: "Piece", symbol: "pc", allowsDecimals: false, measurementType: "QUANTITY" },
+  { name: "Box", symbol: "box", allowsDecimals: false, measurementType: "QUANTITY" },
+  { name: "Litre", symbol: "L", allowsDecimals: true, measurementType: "LIQUID" },
+  { name: "Kilogram", symbol: "kg", allowsDecimals: true, measurementType: "WEIGHT" },
 ] as const;
 
 const normalizeName = (name: string) => name.trim().toLowerCase();

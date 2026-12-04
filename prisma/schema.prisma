@@ -15,6 +15,12 @@ enum UserRole {
   STAFF
 }
 
+enum UnitMeasurementType {
+  QUANTITY
+  WEIGHT
+  LIQUID
+}
+
 enum SaleStatus {
   DRAFT
   POSTED
@@ -186,6 +192,7 @@ model Unit {
   id             String    @id @default(uuid()) @db.Uuid
   name           String    @unique
   symbol         String?   @db.VarChar(5)
+  measurementType UnitMeasurementType @default(QUANTITY) @map("measurement_type")
   active         Boolean   @default(true)
   allowsDecimals Boolean   @default(false) @map("allows_decimals")
   createdAt      DateTime  @default(now()) @map("created_at")

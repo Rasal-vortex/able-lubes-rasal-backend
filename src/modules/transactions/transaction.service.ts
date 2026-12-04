@@ -9,6 +9,8 @@ import { createPurchaseInitialPayment } from "../payments/payment.service.js";
 import { netSupplierCredit, netSupplierPayment, netSupplierReallocation } from "../payments/supplier-balance.js";
 import { CREDIT_BILL_CANCELLATION_TRANSACTION_TIMEOUT_MS, CREDIT_BILL_CANCELLATION_WINDOW_HOURS, PURCHASE_CANCELLATION_PREVIEW_TRANSACTION_TIMEOUT_MS } from "../../config/env.js";
 import { synchronizeProductListingDefault } from "../products/product-default.js";
+import { DISPLAY_UNITS_BY_MEASUREMENT_TYPE } from "../../shared/quantity-display.js";
+import type { SmallQuantityMeasurementType } from "../../shared/quantity-display.js";
 
 const dec = (n: Prisma.Decimal | number | string) => new Prisma.Decimal(n);
 type SaleCancellationInput = {
@@ -99,9 +101,19 @@ export async function createSale(input: any, attempt = 0) {
           throw new ApiError(400, "Selected batch does not belong to the selected product");
         validateQuantity(row.quantity, product.unit);
         if (row.displayQuantity !== undefined) {
-          const isKilogram = product.unit.name.trim().toLowerCase() === "kilogram" || product.unit.symbol?.trim().toLowerCase() === "kg";
-          if (!isKilogram || row.displayUnitName !== "Gram" || row.displayUnitSymbol !== "g" || !dec(row.displayQuantity).div(1000).eq(dec(row.quantity)))
-            throw new ApiError(400, "Gram quantity must match the product quantity in kilograms");
+          const displayUnit = DISPLAY_UNITS_BY_MEASUREMENT_TYPE[
+            product.unit.measurementType as SmallQuantityMeasurementType
+          ];
+          if (
+            !displayUnit ||
+            row.displayUnitName !== displayUnit.name ||
+            row.displayUnitSymbol !== displayUnit.symbol ||
+            !dec(row.displayQuantity)
+              .div(displayUnit.unitsPerBaseUnit)
+              .eq(dec(row.quantity))
+          ) {
+            throw new ApiError(400, "Displayed quantity does not match the product's base quantity");
+          }
         }
         const quantity = dec(row.quantity);
         const priorBatchQuantity = quantityByBatch.get(batch.id) ?? dec(0);
@@ -132,8 +144,8 @@ export async function createSale(input: any, attempt = 0) {
           unitAllowsDecimalsSnapshot: product.unit.allowsDecimals,
           ...(row.displayQuantity !== undefined ? {
             displayQuantity: dec(row.displayQuantity),
-            displayUnitNameSnapshot: "Gram",
-            displayUnitSymbolSnapshot: "g",
+            displayUnitNameSnapshot: row.displayUnitName,
+            displayUnitSymbolSnapshot: row.displayUnitSymbol,
           } : {}),
         });
       }
