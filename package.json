@@ -19,7 +19,11 @@
     "format": "prettier --write \"src/**/*.ts\" \"prisma/**/*.ts\" \"prisma.config.ts\"",
     "format:check": "prettier --check \"src/**/*.ts\" \"prisma/**/*.ts\" \"prisma.config.ts\"",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "test:db:status": "tsx scripts/test-db.ts status",
+    "test:db:deploy": "tsx scripts/test-db.ts deploy",
+    "test:db:seed": "tsx scripts/test-db.ts seed",
+    "test:integration": "tsx scripts/test-db.ts integration"
   },
   "dependencies": {
     "@prisma/adapter-pg": "^7.0.0",

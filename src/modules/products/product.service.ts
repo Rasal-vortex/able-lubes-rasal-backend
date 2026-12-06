@@ -8,6 +8,7 @@ import { Prisma } from "../../../generated/prisma/client.js";
 import { createHash } from "node:crypto";
 import { synchronizeProductListingDefault } from "./product-default.js";
 import { PRODUCT_CREATION_TRANSACTION_TIMEOUT_MS } from "../../config/env.js";
+import { resolveDefaultBranch } from "../../shared/branch.js";
 
 const stableValue = (value: any): any => {
   if (Array.isArray(value)) return value.map(stableValue);
@@ -52,19 +53,19 @@ export async function getProduct(id: string) {
 }
 
 export async function createProduct(data: any, userId: string) {
-  const { qty = 0, batches, ...product } = data;
+  const { qty = 0, batches, branchId: _ignoredBranchId, ...product } = data;
   try {
     const createdProduct = await prisma.$transaction(async (tx) => {
-      const [brand, unit] = await Promise.all([
-        tx.brand.findFirst({
-          where: { id: product.brandId, active: true },
-          select: { id: true },
-        }),
-        tx.unit.findFirst({
-          where: { id: product.unitId, active: true },
-          select: { id: true, name: true, allowsDecimals: true },
-        }),
-      ]);
+      const branch = await resolveDefaultBranch(tx);
+      // Interactive transactions use one PostgreSQL connection; keep its queries sequential.
+      const brand = await tx.brand.findFirst({
+        where: { id: product.brandId, active: true },
+        select: { id: true },
+      });
+      const unit = await tx.unit.findFirst({
+        where: { id: product.unitId, active: true },
+        select: { id: true, name: true, allowsDecimals: true },
+      });
       if (!brand) throw new ApiError(400, "Brand is missing or inactive");
       if (!unit) throw new ApiError(400, "Unit is missing or inactive");
       const batchInputs = batches ?? (Number(qty) > 0 ? [{
@@ -86,13 +87,13 @@ export async function createProduct(data: any, userId: string) {
         : new Prisma.Decimal(product.purchaseRate);
       const created = await tx.product.create({
         data: {
+          branchId: branch.id,
           ...product,
           purchaseRate: averagePurchaseRate,
           sellingPrice: defaultBatch?.sellingRate ?? product.sellingPrice,
           mrp: defaultBatch?.mrp ?? (defaultBatch ? null : product.mrp),
           currentStock: totalQuantity,
         },
-        include: { brand: true, unit: true },
       });
       let stockAfter = new Prisma.Decimal(0);
       for (const batch of batchInputs) {
@@ -113,6 +114,7 @@ export async function createProduct(data: any, userId: string) {
         });
         await tx.stockMovement.create({
           data: {
+            branchId: branch.id,
             productId: created.id,
             inventoryBatchId: createdBatch.id,
             type: "OPENING_STOCK",
@@ -126,16 +128,13 @@ export async function createProduct(data: any, userId: string) {
         stockAfter = stockAfter.add(batchQuantity);
       }
       await synchronizeProductListingDefault(tx, created.id);
-      return tx.product.findUniqueOrThrow({
-        where: { id: created.id },
-        include: {
-          brand: true,
-          unit: true,
-          inventoryBatches: {
-            where: { status: "ACTIVE", remainingQuantity: { gt: 0 } },
-          },
-        },
+      const finalProduct = await tx.product.findUniqueOrThrow({ where: { id: created.id } });
+      const finalBrand = await tx.brand.findUnique({ where: { id: finalProduct.brandId } });
+      const finalUnit = await tx.unit.findUnique({ where: { id: finalProduct.unitId } });
+      const inventoryBatches = await tx.inventoryBatch.findMany({
+        where: { productId: created.id, status: "ACTIVE", remainingQuantity: { gt: 0 } },
       });
+      return { ...finalProduct, brand: finalBrand, unit: finalUnit, inventoryBatches };
     }, { timeout: PRODUCT_CREATION_TRANSACTION_TIMEOUT_MS });
     return productSerializer(createdProduct);
   } catch (error) {
@@ -151,13 +150,24 @@ export async function createProduct(data: any, userId: string) {
 
 export async function updateProduct(id: string, data: any, userId?: string, userRole = "STAFF") {
   const idempotencyKey = data.idempotencyKey as string | undefined;
-  const { idempotencyKey: _ignoredKey, ...requestPayload } = data;
+  const { idempotencyKey: _ignoredKey, branchId: _ignoredBranchId, ...requestPayload } = data;
   const requestHash = createHash("sha256").update(JSON.stringify(stableValue({ productId: id, payload: requestPayload }))).digest("hex");
-  const fetchProduct = (tx: Prisma.TransactionClient) => tx.product.findUniqueOrThrow({ where: { id }, include: productUpdateIncludes });
+  const fetchProduct = async (tx: Prisma.TransactionClient) => {
+    const product = await tx.product.findUniqueOrThrow({ where: { id } });
+    const brand = await tx.brand.findUnique({ where: { id: product.brandId } });
+    const unit = await tx.unit.findUnique({ where: { id: product.unitId } });
+    const inventoryBatches = await tx.inventoryBatch.findMany({
+      where: productUpdateIncludes.inventoryBatches.where,
+      orderBy: productUpdateIncludes.inventoryBatches.orderBy,
+      // Keep the same full batch payload the previous include returned.
+    });
+    return { ...product, brand, unit, inventoryBatches };
+  };
 
   try {
     const updated = await prisma.$transaction(
       async (tx) => {
+        const branch = await resolveDefaultBranch(tx);
         if (idempotencyKey) {
           const prior = await tx.productUpdateOperation.findUnique({ where: { idempotencyKey } });
           if (prior) {
@@ -170,6 +180,7 @@ export async function updateProduct(id: string, data: any, userId?: string, user
         const { batchPricing, ...requestedProductData } = requestPayload;
         const product = await tx.product.findUnique({ where: { id }, include: { unit: true, brand: true } });
         if (!product) throw new ApiError(404, "Product not found");
+        if (product.branchId !== branch.id) throw new ApiError(409, "This product does not belong to the configured branch");
         if (idempotencyKey) await tx.productUpdateOperation.create({ data: { idempotencyKey, productId: id, requestHash } });
         const sellingPrice = requestedProductData.sellingPrice ?? product.sellingPrice;
         const mrp = requestedProductData.mrp !== undefined ? requestedProductData.mrp : product.mrp;
@@ -187,11 +198,10 @@ export async function updateProduct(id: string, data: any, userId?: string, user
         if (requestedProductData.unitId && requestedProductData.unitId !== product.unitId) {
           const unit = await tx.unit.findFirst({ where: { id: requestedProductData.unitId, active: true } });
           if (!unit) throw new ApiError(400, "Unit is missing or inactive");
-          const [saleHistory, purchaseHistory, stockHistory] = await Promise.all([
-            tx.saleItem.count({ where: { productId: id } }),
-            tx.purchaseItem.count({ where: { productId: id } }),
-            tx.stockMovement.count({ where: { productId: id } }),
-          ]);
+          // These checks share the interactive transaction's single PostgreSQL connection.
+          const saleHistory = await tx.saleItem.count({ where: { productId: id } });
+          const purchaseHistory = await tx.purchaseItem.count({ where: { productId: id } });
+          const stockHistory = await tx.stockMovement.count({ where: { productId: id } });
           if (saleHistory > 0 || purchaseHistory > 0 || stockHistory > 0)
             throw new ApiError(409, "The product unit cannot be changed because transaction or stock history exists.");
           if (product.currentStock.gt(0)) validateQuantity(product.currentStock.toString(), unit);
@@ -277,6 +287,7 @@ export async function updateProduct(id: string, data: any, userId?: string, user
               if (stockChanged.count !== 1) throw new ApiError(409, "Product stock changed while reducing a batch; refresh and retry");
               currentStock = currentStock.sub(delta);
               await tx.stockMovement.create({ data: {
+                branchId: product.branchId,
                 productId: id, inventoryBatchId: existing.id, type: "ADJUSTMENT", direction: "OUT", quantity: delta,
                 stockAfter: currentStock, reason: "Product batch quantity reduced", notes: "Batch quantity edited in product drawer", createdById: userId,
               } });
@@ -302,6 +313,7 @@ export async function updateProduct(id: string, data: any, userId?: string, user
             const stockChanged = await tx.product.update({ where: { id }, data: { currentStock: { increment: quantity } }, select: { currentStock: true } });
             currentStock = stockChanged.currentStock;
             await tx.stockMovement.create({ data: {
+              branchId: product.branchId,
               productId: id, inventoryBatchId: createdBatch.id, type: "ADJUSTMENT", direction: "IN", quantity,
               stockAfter: currentStock, reason: "Product batch added", createdById: userId,
             } });

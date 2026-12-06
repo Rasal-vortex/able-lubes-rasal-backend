@@ -1,5 +1,6 @@
 import { Prisma } from "../../../generated/prisma/client.js";
 import { ApiError } from "../../shared/errors.js";
+import { resolveDefaultBranch } from "../../shared/branch.js";
 
 const zero = () => new Prisma.Decimal(0);
 
@@ -8,6 +9,7 @@ export async function applySupplierCredits(
   tx: Prisma.TransactionClient,
   supplierId: string,
 ) {
+  const branch = await resolveDefaultBranch(tx);
   const lockedSupplier = await tx.supplier.updateMany({
     where: { id: supplierId },
     data: { updatedAt: new Date() },
@@ -15,7 +17,7 @@ export async function applySupplierCredits(
   if (lockedSupplier.count !== 1) throw new ApiError(404, "Supplier not found");
 
   const credits = await tx.supplierCredit.findMany({
-    where: { supplierId },
+    where: { supplierId, sourcePayment: { is: { branchId: branch.id } } },
     orderBy: [{ createdAt: "asc" }, { id: "asc" }],
     include: {
       applications: { select: { amount: true, reversals: { select: { id: true } } } },
@@ -23,7 +25,7 @@ export async function applySupplierCredits(
     },
   });
   const purchases = await tx.purchase.findMany({
-    where: { supplierId, status: "POSTED" },
+    where: { supplierId, status: "POSTED", branchId: branch.id },
     orderBy: [{ purchaseDate: "asc" }, { createdAt: "asc" }, { id: "asc" }],
     include: {
       payments: { select: { amount: true, reversals: { select: { amount: true } } } },
@@ -69,7 +71,7 @@ export async function applySupplierCredits(
       if (allocation.lte(0)) continue;
 
       const lockedPurchase = await tx.purchase.updateMany({
-        where: { id: purchase.id, status: "POSTED" },
+        where: { id: purchase.id, branchId: branch.id, status: "POSTED" },
         data: { updatedAt: new Date() },
       });
       if (lockedPurchase.count !== 1)

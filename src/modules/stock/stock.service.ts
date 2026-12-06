@@ -4,17 +4,20 @@ import { ApiError } from "../../shared/errors.js";
 import { pageMeta } from "../../shared/pagination.js";
 import { validateQuantity } from "../../shared/quantity.js";
 import { synchronizeProductListingDefault } from "../products/product-default.js";
+import { resolveDefaultBranch } from "../../shared/branch.js";
 
 const dec = (n: number | string) => new Prisma.Decimal(n);
 export async function createAdjustment(input: any, userId: string) {
   return prisma.$transaction(
     async (tx) => {
+      const branch = await resolveDefaultBranch(tx);
       const product = await tx.product.findFirst({
-        where: { id: input.productId, active: true },
-        include: { unit: true },
+        where: { id: input.productId, active: true, branchId: branch.id },
       });
       if (!product) throw new ApiError(404, "Active product not found");
-      validateQuantity(input.quantity, product.unit);
+      const unit = await tx.unit.findUnique({ where: { id: product.unitId } });
+      if (!unit) throw new ApiError(409, "Product unit is unavailable");
+      validateQuantity(input.quantity, unit);
       const quantity = dec(input.quantity);
       let batchId: string;
       if (input.direction === "IN") {
@@ -111,6 +114,7 @@ export async function createAdjustment(input: any, userId: string) {
         );
       const movement = await tx.stockMovement.create({
         data: {
+          branchId: product.branchId,
           productId: product.id,
           inventoryBatchId: batchId,
           type: "ADJUSTMENT",
@@ -121,19 +125,21 @@ export async function createAdjustment(input: any, userId: string) {
           notes: input.notes ?? null,
           createdById: userId,
         },
-        include: {
-          product: { include: { brand: true, unit: true } },
-          inventoryBatch: true,
-          createdBy: { select: { id: true, name: true, email: true } },
-        },
       });
       await synchronizeProductListingDefault(tx, product.id);
+      const updatedProduct = await tx.product.findUniqueOrThrow({ where: { id: product.id } });
+      const brand = await tx.brand.findUnique({ where: { id: updatedProduct.brandId } });
+      const inventoryBatch = await tx.inventoryBatch.findUnique({ where: { id: batchId } });
+      const createdBy = await tx.user.findUnique({ where: { id: userId }, select: { id: true, name: true, email: true } });
       return {
         ...movement,
         unitId: product.unitId,
-        unitName: product.unit.name,
-        unitSymbol: product.unit.symbol,
-        unitAllowsDecimals: product.unit.allowsDecimals,
+        unitName: unit.name,
+        unitSymbol: unit.symbol,
+        unitAllowsDecimals: unit.allowsDecimals,
+        product: { ...updatedProduct, brand, unit },
+        inventoryBatch,
+        createdBy,
       };
     },
     { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },

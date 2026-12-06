@@ -7,6 +7,7 @@ import { env } from "./config/env.js";
 import { errorHandler, notFound } from "./shared/errors.js";
 import v1Routes from "./routes/v1.js";
 import { openApiDocument } from "./openapi.js";
+import { requireSingleBranch } from "./middlewares/single-branch.js";
 
 const app = express();
 app.disable("x-powered-by");
@@ -20,7 +21,7 @@ app.get("/health", (_req, res) =>
   res.json({ success: true, data: { status: "ok" } }),
 );
 app.use("/docs", swaggerUi.serve, swaggerUi.setup(openApiDocument));
-app.use("/api/v1", v1Routes);
+app.use("/api/v1", requireSingleBranch, v1Routes);
 app.use(notFound);
 app.use(errorHandler);
 export default app;

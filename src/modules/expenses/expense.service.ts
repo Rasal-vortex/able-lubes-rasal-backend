@@ -2,6 +2,8 @@ import { ApiError } from "../../shared/errors.js";
 import { pageMeta } from "../../shared/pagination.js";
 import { expenseModel } from "./expense.model.js";
 import { expenseSerializer } from "./expense.serializer.js";
+import { prisma } from "../../config/prisma.js";
+import { resolveDefaultBranch } from "../../shared/branch.js";
 export async function listExpenses(q: any) {
   const where: any = {
     ...(q.search
@@ -31,16 +33,27 @@ export async function listExpenses(q: any) {
   };
 }
 export async function createExpense(data: any) {
-  return expenseSerializer(
-    await expenseModel.create({
-      ...data,
-      description: typeof data.description === "string" ? data.description.trim() : "",
-      expenseDate: data.expenseDate ?? new Date(),
-    }),
-  );
+  return prisma.$transaction(async (tx) => {
+    const branch = await resolveDefaultBranch(tx);
+    const { branchId: _ignoredBranchId, ...expenseData } = data;
+    const created = await tx.expense.create({
+      data: {
+        ...expenseData,
+        branchId: branch.id,
+        description: typeof data.description === "string" ? data.description.trim() : "",
+        expenseDate: data.expenseDate ?? new Date(),
+      },
+    });
+    return expenseSerializer(created);
+  });
 }
 export async function updateExpense(id: string, data: any) {
-  if (!(await expenseModel.get(id)))
-    throw new ApiError(404, "Expense not found");
-  return expenseSerializer(await expenseModel.update(id, data));
+  return prisma.$transaction(async (tx) => {
+    const branch = await resolveDefaultBranch(tx);
+    const existing = await tx.expense.findUnique({ where: { id } });
+    if (!existing) throw new ApiError(404, "Expense not found");
+    if (existing.branchId !== branch.id) throw new ApiError(409, "This expense does not belong to the configured branch");
+    const { branchId: _ignoredBranchId, ...expenseData } = data;
+    return expenseSerializer(await tx.expense.update({ where: { id }, data: expenseData }));
+  });
 }

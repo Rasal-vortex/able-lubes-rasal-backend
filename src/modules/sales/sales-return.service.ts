@@ -2,6 +2,7 @@ import { Prisma } from "../../../generated/prisma/client.js";
 import { prisma } from "../../config/prisma.js";
 import { ApiError } from "../../shared/errors.js";
 import { synchronizeProductListingDefault } from "../products/product-default.js";
+import { resolveDefaultBranch } from "../../shared/branch.js";
 
 const dec = (value: Prisma.Decimal | number | string) => new Prisma.Decimal(value);
 const money = (value: Prisma.Decimal) => value.toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
@@ -122,21 +123,57 @@ export async function getSaleForReturn(id: string) {
   return serializeSale(sale);
 }
 
+async function loadSaleForReturn(tx: Prisma.TransactionClient, saleId: string) {
+  const sale = await tx.sale.findUnique({ where: { id: saleId } });
+  if (!sale) return null;
+  const items = await tx.saleItem.findMany({ where: { saleId } });
+  const productIds = [...new Set(items.map((item) => item.productId))];
+  const batchIds = [...new Set(items.flatMap((item) => item.inventoryBatchId ? [item.inventoryBatchId] : []))];
+  const saleItemIds = items.map((item) => item.id);
+  const productRows = productIds.length ? await tx.product.findMany({ where: { id: { in: productIds } } }) : [];
+  const units = productRows.length ? await tx.unit.findMany({ where: { id: { in: [...new Set(productRows.map((product) => product.unitId))] } } }) : [];
+  const batches = batchIds.length ? await tx.inventoryBatch.findMany({ where: { id: { in: batchIds } } }) : [];
+  const priorItemReturns = saleItemIds.length ? await tx.salesReturnItem.findMany({ where: { saleItemId: { in: saleItemIds } } }) : [];
+  const returns = await tx.salesReturn.findMany({ where: { saleId }, orderBy: { returnedAt: "desc" } });
+  const returnIds = returns.map((row) => row.id);
+  const returnItems = returnIds.length ? await tx.salesReturnItem.findMany({ where: { salesReturnId: { in: returnIds } } }) : [];
+  const settlements = returnIds.length ? await tx.salesReturnSettlement.findMany({ where: { salesReturnId: { in: returnIds } } }) : [];
+  const payments = await tx.customerPayment.findMany({ where: { saleId } });
+  const cancellation = await tx.saleCancellation.findUnique({ where: { saleId }, select: { id: true } });
+  const creditBill = await tx.customerCreditBill.findUnique({ where: { saleId } });
+  const creditBillPayments = creditBill
+    ? await tx.customerCreditBillPayment.findMany({ where: { creditBillId: creditBill.id }, select: { amount: true } })
+    : [];
+  const productById = new Map(productRows.map((product) => [product.id, product]));
+  const unitById = new Map(units.map((unit) => [unit.id, unit]));
+  const batchById = new Map(batches.map((batch) => [batch.id, batch]));
+  const itemReturnsBySaleItem = new Map<string, typeof priorItemReturns>();
+  for (const row of priorItemReturns) itemReturnsBySaleItem.set(row.saleItemId, [...(itemReturnsBySaleItem.get(row.saleItemId) ?? []), row]);
+  const returnItemsByReturn = new Map<string, typeof returnItems>();
+  for (const row of returnItems) returnItemsByReturn.set(row.salesReturnId, [...(returnItemsByReturn.get(row.salesReturnId) ?? []), row]);
+  const settlementsByReturn = new Map<string, typeof settlements>();
+  for (const row of settlements) settlementsByReturn.set(row.salesReturnId, [...(settlementsByReturn.get(row.salesReturnId) ?? []), row]);
+  return {
+    ...sale,
+    items: items.map((item) => {
+      const product = productById.get(item.productId)!;
+      return { ...item, product: { ...product, unit: unitById.get(product.unitId)! }, inventoryBatch: item.inventoryBatchId ? batchById.get(item.inventoryBatchId) ?? null : null, returns: itemReturnsBySaleItem.get(item.id) ?? [] };
+    }),
+    returns: returns.map((row) => ({ ...row, items: returnItemsByReturn.get(row.id) ?? [], settlements: settlementsByReturn.get(row.id) ?? [] })),
+    payments,
+    cancellation,
+    creditBill: creditBill ? { ...creditBill, payments: creditBillPayments } : null,
+  };
+}
+
 async function createReturnWithinTransaction(tx: Prisma.TransactionClient, saleId: string, input: any, userId: string) {
+  const branch = await resolveDefaultBranch(tx);
   const priorByKey = await tx.salesReturn.findUnique({ where: { idempotencyKey: input.idempotencyKey }, include: { items: true, settlements: true } });
   if (priorByKey) return { id: priorByKey.id, amount: priorByKey.amount.toString(), replayed: true };
 
-  const sale = await tx.sale.findUnique({
-    where: { id: saleId },
-    include: {
-      items: { include: { product: { include: { unit: true } }, inventoryBatch: true, returns: true } },
-      returns: { include: { items: true, settlements: true } },
-      payments: true,
-      cancellation: true,
-      creditBill: { include: { payments: { select: { amount: true } } } },
-    },
-  });
+  const sale = await loadSaleForReturn(tx, saleId);
   if (!sale) throw new ApiError(404, "Sale not found");
+  if (sale.branchId !== branch.id || sale.items.some((item) => item.product.branchId !== branch.id)) throw new ApiError(409, "This sale does not belong to the configured branch");
   if (sale.status !== "POSTED" || sale.cancellation) throw new ApiError(409, "Only active posted sales can be returned");
   const reason = input.reason.trim();
   if (!reason) throw new ApiError(400, "A return reason is required");
@@ -247,7 +284,7 @@ async function createReturnWithinTransaction(tx: Prisma.TransactionClient, saleI
     }
   }
   if (input.settlementType === "CUSTOMER_CREDIT" && settlementAmount.gt(0)) {
-    await tx.customerStoreCreditTransaction.create({ data: { customerId: sale.customerId!, type: "CREDIT", amount: settlementAmount, salesReturnId: salesReturn.id } });
+    await tx.customerStoreCreditTransaction.create({ data: { branchId: sale.branchId, customerId: sale.customerId!, type: "CREDIT", amount: settlementAmount, salesReturnId: salesReturn.id } });
   }
 
   for (const [batchId, quantity] of quantitiesByBatch) {
@@ -266,6 +303,7 @@ async function createReturnWithinTransaction(tx: Prisma.TransactionClient, saleI
     const productBatchIds = [...quantitiesByBatch.entries()].filter(([batchId]) => sale.items.some((item) => item.inventoryBatchId === batchId && item.productId === productId));
     for (const [batchId, restoredQuantity] of productBatchIds) {
       await tx.stockMovement.create({ data: {
+        branchId: sale.branchId,
         productId, inventoryBatchId: batchId, type: "SALE_RETURN", direction: "IN", quantity: restoredQuantity,
         stockAfter: product.currentStock, reason: `Sales return ${sale.invoiceNumber}`, notes: reason, createdById: userId,
       } });
@@ -296,10 +334,12 @@ export async function createSalesReturn(saleId: string, input: any, userId: stri
 
 export async function settlePendingSalesReturn(returnId: string, input: any, userId: string) {
   return prisma.$transaction(async (tx) => {
+    const branch = await resolveDefaultBranch(tx);
     const replay = await tx.salesReturnSettlement.findUnique({ where: { idempotencyKey: input.idempotencyKey } });
     if (replay) return { id: replay.id, amount: replay.amount.toString(), replayed: true };
     const salesReturn = await tx.salesReturn.findUnique({ where: { id: returnId }, include: { sale: { include: { payments: true } }, settlements: true } });
     if (!salesReturn) throw new ApiError(404, "Sales return not found");
+    if (salesReturn.sale.branchId !== branch.id) throw new ApiError(409, "This return does not belong to the configured branch");
     if (salesReturn.settlementType !== "PENDING") throw new ApiError(409, "This return has no pending refund payable");
     const alreadySettled = salesReturn.settlements.filter((row) => row.type === "REFUND").reduce((sum, row) => sum.add(row.amount), dec(0));
     const pending = salesReturn.amount.sub(salesReturn.creditAppliedAmount).sub(alreadySettled);
@@ -310,9 +350,12 @@ export async function settlePendingSalesReturn(returnId: string, input: any, use
     const allReturnRefunds = await tx.salesReturnSettlement.aggregate({ where: { salesReturn: { saleId: salesReturn.saleId }, type: "REFUND" }, _sum: { amount: true } });
     if (refundTotal.add(allReturnRefunds._sum.amount ?? dec(0)).gt(originalCollected))
       throw new ApiError(400, "Refunds cannot exceed the original Cash and UPI payments received, less prior refunds");
-    const created = await Promise.all(refunds.map((refund) => tx.salesReturnSettlement.create({
-      data: { idempotencyKey: refund === refunds[0] ? input.idempotencyKey : undefined, salesReturnId: salesReturn.id, type: "REFUND", amount: dec(refund.amount), method: refund.method, reference: refund.reference?.trim() || null, createdById: userId },
-    })));
+    const created = [];
+    for (const [index, refund] of refunds.entries()) {
+      created.push(await tx.salesReturnSettlement.create({
+        data: { idempotencyKey: index === 0 ? input.idempotencyKey : undefined, salesReturnId: salesReturn.id, type: "REFUND", amount: dec(refund.amount), method: refund.method, reference: refund.reference?.trim() || null, createdById: userId },
+      }));
+    }
     return { id: created[0]?.id, amount: refundTotal.toString(), pendingRefundPayable: pending.sub(refundTotal).toString(), replayed: false };
   }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
 }

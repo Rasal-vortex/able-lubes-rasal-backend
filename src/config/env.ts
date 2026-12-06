@@ -12,6 +12,7 @@ const envSchema = z.object({
   REFRESH_TOKEN_TTL_DAYS: z.coerce.number().int().positive().max(90).default(30),
   CORS_ORIGIN: z.string().default("http://localhost:3000"),
   BUSINESS_TIME_ZONE: z.string().default("Asia/Kolkata"),
+  DEFAULT_BRANCH_CODE: z.string().trim().min(1).default("MJR"),
   ADMIN_NAME: z.string().default("Able Lubes Admin"),
   ADMIN_EMAIL: z.string().email().default("admin@example.com"),
   ADMIN_PASSWORD: z.string().min(12).optional(),

@@ -5,6 +5,7 @@ import { ApiError } from "../../shared/errors.js";
 import { paymentModel } from "./payment.model.js";
 import { supplierPurchaseSettlement } from "./supplier-balance.js";
 import { paymentSerializer } from "./payment.serializer.js";
+import { resolveDefaultBranch } from "../../shared/branch.js";
 const amount = (value: Prisma.Decimal | number | string) => new Prisma.Decimal(value);
 
 export async function recordCustomerPayment(input: any) {
@@ -22,6 +23,7 @@ export async function recordCustomerPayment(input: any) {
   try {
     return await prisma.$transaction(
       async (tx) => {
+        const branch = await resolveDefaultBranch(tx);
         if (input.idempotencyKey) {
           const prior = await tx.customerPayment.findUnique({ where: { idempotencyKey: input.idempotencyKey } });
           const resolved = await resolveIdempotentPayment(prior);
@@ -30,6 +32,7 @@ export async function recordCustomerPayment(input: any) {
         const sale = await paymentModel.sale(input.saleId, tx);
       if (!sale || sale.status !== "POSTED")
         throw new ApiError(404, "Posted sale not found");
+      if (sale.branchId !== branch.id) throw new ApiError(409, "This sale does not belong to the configured branch");
       if (input.customerId && sale.customerId !== input.customerId)
         throw new ApiError(
           400,
@@ -85,6 +88,7 @@ export async function recordCustomerPayment(input: any) {
       const payment = await paymentModel.createCustomerPayment(
         {
           ...input,
+          branchId: sale.branchId,
           customerId: sale.customerId,
           paymentDate,
           amount: paymentAmount,
@@ -94,7 +98,7 @@ export async function recordCustomerPayment(input: any) {
       );
       if (input.method === "STORE_CREDIT") {
         await tx.customerStoreCreditTransaction.create({
-          data: { customerId: sale.customerId!, type: "DEBIT", amount: paymentAmount, saleId: sale.id, paymentId: payment.id },
+          data: { branchId: sale.branchId, customerId: sale.customerId!, type: "DEBIT", amount: paymentAmount, saleId: sale.id, paymentId: payment.id },
         });
       }
       await paymentModel.setSalePaymentStatus(
@@ -121,23 +125,39 @@ export async function createPurchaseInitialPayment(
   tx: Prisma.TransactionClient,
   input: { supplierId: string; purchaseId: string; amount: Prisma.Decimal; method: "CASH" | "UPI"; notes?: string },
 ) {
+  const branch = await resolveDefaultBranch(tx);
   const purchase = await tx.purchase.findUnique({
     where: { id: input.purchaseId },
-    select: { id: true, supplierId: true, status: true, totalAmount: true },
+    select: { id: true, branchId: true, supplierId: true, status: true, totalAmount: true },
   });
   if (!purchase || purchase.status !== "POSTED") throw new ApiError(409, "The new purchase is not available for payment");
+  if (purchase.branchId !== branch.id) throw new ApiError(409, "This purchase does not belong to the configured branch");
   if (purchase.supplierId !== input.supplierId) throw new ApiError(400, "Payment supplier must match the purchase supplier");
-  const settlement = supplierPurchaseSettlement(await tx.purchase.findUniqueOrThrow({
-    where: { id: purchase.id },
-    include: {
-      payments: { select: { amount: true, reversals: { select: { amount: true } } } },
-      incomingPaymentReallocations: { select: { amount: true, reversals: { select: { amount: true } } } },
-      supplierCreditApplications: { select: { amount: true, reversals: { select: { id: true } } } },
-    },
-  }));
+  const [payments, incomingPaymentReallocations, supplierCreditApplications] = await (async () => {
+    const payments = await tx.supplierPayment.findMany({
+      where: { purchaseId: purchase.id },
+      select: { amount: true, reversals: { select: { amount: true } } },
+    });
+    const incomingPaymentReallocations = await tx.supplierPaymentReallocation.findMany({
+      where: { targetPurchaseId: purchase.id },
+      select: { amount: true, reversals: { select: { amount: true } } },
+    });
+    const supplierCreditApplications = await tx.supplierCreditApplication.findMany({
+      where: { purchaseId: purchase.id },
+      select: { amount: true, reversals: { select: { id: true } } },
+    });
+    return [payments, incomingPaymentReallocations, supplierCreditApplications] as const;
+  })();
+  const settlement = supplierPurchaseSettlement({
+    totalAmount: purchase.totalAmount,
+    payments,
+    incomingPaymentReallocations,
+    supplierCreditApplications,
+  });
   if (input.amount.lte(0) || input.amount.gt(settlement.outstanding))
     throw new ApiError(400, "Initial payment cannot exceed the purchase's remaining balance");
   return paymentModel.createSupplierPayment({
+    branchId: purchase.branchId,
     supplierId: purchase.supplierId,
     purchaseId: purchase.id,
     paymentGroupId: randomUUID(),
@@ -188,13 +208,14 @@ export async function recordSupplierPayment(input: any) {
   try {
     return await prisma.$transaction(
       async (tx) => {
+        const branch = await resolveDefaultBranch(tx);
         const prior = await resolvePrior(tx);
         if (prior) return prior;
       const reusedGroup = await tx.supplierPayment.findFirst({ where: { paymentGroupId: input.idempotencyKey }, select: { id: true } });
       if (reusedGroup) throw new ApiError(409, "This payment request key is already associated with another payment group");
       const selectedPurchase = await tx.purchase.findUnique({
         where: { id: input.purchaseId },
-        select: { id: true, supplierId: true, status: true },
+        select: { id: true, branchId: true, supplierId: true, status: true },
       });
       if (!selectedPurchase || selectedPurchase.status !== "POSTED")
         throw new ApiError(404, "Posted purchase not found");
@@ -203,22 +224,41 @@ export async function recordSupplierPayment(input: any) {
           400,
           "Payment supplier must match the purchase supplier",
         );
+      if (selectedPurchase.branchId !== branch.id) throw new ApiError(409, "This purchase does not belong to the configured branch");
       const paymentAmount = tenders.reduce(
         (total, tender) => total.add(tender.amount),
         amount(0),
       );
       const purchases = await tx.purchase.findMany({
-        where: { supplierId: input.supplierId, status: "POSTED" },
+        where: { supplierId: input.supplierId, status: "POSTED", branchId: branch.id },
         orderBy: [{ purchaseDate: "asc" }, { createdAt: "asc" }, { id: "asc" }],
-        include: {
-          payments: { select: { amount: true, reversals: { select: { amount: true } } } },
-          incomingPaymentReallocations: { select: { amount: true, reversals: { select: { amount: true } } } },
-          supplierCreditApplications: { select: { amount: true, reversals: { select: { id: true } } } },
-        },
+        select: { id: true, purchaseNumber: true, totalAmount: true },
       });
+      const purchaseIds = purchases.map((purchase) => purchase.id);
+      const paymentRows = purchaseIds.length ? await tx.supplierPayment.findMany({ where: { purchaseId: { in: purchaseIds } }, select: { id: true, purchaseId: true, amount: true } }) : [];
+      const paymentReversalRows = paymentRows.length ? await tx.supplierPaymentReversal.findMany({ where: { originalPaymentId: { in: paymentRows.map((row) => row.id) } }, select: { originalPaymentId: true, amount: true } }) : [];
+      const reallocationRows = purchaseIds.length ? await tx.supplierPaymentReallocation.findMany({ where: { targetPurchaseId: { in: purchaseIds } }, select: { id: true, targetPurchaseId: true, amount: true } }) : [];
+      const reallocationReversalRows = reallocationRows.length ? await tx.supplierPaymentReallocationReversal.findMany({ where: { reallocationId: { in: reallocationRows.map((row) => row.id) } }, select: { reallocationId: true, amount: true } }) : [];
+      const creditApplicationRows = purchaseIds.length ? await tx.supplierCreditApplication.findMany({ where: { purchaseId: { in: purchaseIds } }, select: { id: true, purchaseId: true, amount: true } }) : [];
+      const creditApplicationReversalRows = creditApplicationRows.length ? await tx.supplierCreditApplicationReversal.findMany({ where: { applicationId: { in: creditApplicationRows.map((row) => row.id) } }, select: { applicationId: true } }) : [];
+      const settlements = new Map(purchases.map((purchase) => {
+        const payments = paymentRows.filter((row) => row.purchaseId === purchase.id).map((row) => ({
+          amount: row.amount,
+          reversals: paymentReversalRows.filter((reversal) => reversal.originalPaymentId === row.id),
+        }));
+        const incomingPaymentReallocations = reallocationRows.filter((row) => row.targetPurchaseId === purchase.id).map((row) => ({
+          amount: row.amount,
+          reversals: reallocationReversalRows.filter((reversal) => reversal.reallocationId === row.id),
+        }));
+        const supplierCreditApplications = creditApplicationRows.filter((row) => row.purchaseId === purchase.id).map((row) => ({
+          amount: row.amount,
+          reversals: creditApplicationReversalRows.filter((reversal) => reversal.applicationId === row.id),
+        }));
+        return [purchase.id, supplierPurchaseSettlement({ ...purchase, payments, incomingPaymentReallocations, supplierCreditApplications })];
+      }));
       const outstandingByPurchase = new Map<string, Prisma.Decimal>();
       for (const purchase of purchases) {
-        outstandingByPurchase.set(purchase.id, supplierPurchaseSettlement(purchase).outstanding);
+        outstandingByPurchase.set(purchase.id, settlements.get(purchase.id)!.outstanding);
       }
       const allocations: Array<{
         purchaseId: string;
@@ -262,10 +302,11 @@ export async function recordSupplierPayment(input: any) {
           throw new ApiError(409, "A purchase changed while recording payment; refresh and retry");
       }
       const paymentGroupId = input.idempotencyKey;
-      const payments = await Promise.all(
-        allocations.map((allocation, index) =>
-          tx.supplierPayment.create({
+      const payments = [];
+      for (const [index, allocation] of allocations.entries()) {
+        payments.push(await tx.supplierPayment.create({
             data: {
+              branchId: selectedPurchase.branchId,
               ...(index === 0 ? { idempotencyKey: input.idempotencyKey, requestHash } : {}),
               supplierId: input.supplierId,
               purchaseId: allocation.purchaseId,
@@ -276,9 +317,8 @@ export async function recordSupplierPayment(input: any) {
               notes: input.notes,
               receiptNumber: input.receiptNumber,
             },
-          }),
-        ),
-      );
+          }));
+      }
       return {
         paymentGroupId,
         supplierId: input.supplierId,

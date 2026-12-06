@@ -26,10 +26,9 @@ export function resolveEffectiveDefaultBatch<T extends DefaultBatchCandidate>(ba
 
 /** Synchronize the selected available batch and its product-level listing prices in the caller's transaction. */
 export async function synchronizeProductListingDefault(tx: Prisma.TransactionClient, productId: string) {
-  const [batches, product] = await Promise.all([
-    tx.inventoryBatch.findMany({ where: { productId }, orderBy: [{ createdAt: "desc" }, { id: "desc" }] }),
-    tx.product.findUnique({ where: { id: productId }, select: { sellingPrice: true, mrp: true } }),
-  ]);
+  // Interactive transactions share a single PostgreSQL client; avoid overlapping client.query calls.
+  const batches = await tx.inventoryBatch.findMany({ where: { productId }, orderBy: [{ createdAt: "desc" }, { id: "desc" }] });
+  const product = await tx.product.findUnique({ where: { id: productId }, select: { sellingPrice: true, mrp: true } });
   if (!product) return null;
 
   const selected = resolveEffectiveDefaultBatch(batches);

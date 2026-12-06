@@ -3,35 +3,56 @@ import { Prisma } from "../../../generated/prisma/client.js";
 import { ApiError } from "../../shared/errors.js";
 import { supplierPurchaseSettlement, netSupplierPayment, netSupplierReallocation } from "../payments/supplier-balance.js";
 import { purchaseCancellationBlockers } from "./purchase-eligibility.js";
+import { resolveDefaultBranch } from "../../shared/branch.js";
 
 const zero = () => new Prisma.Decimal(0);
 type RefundLine = { originalPaymentId: string; amount: number | string };
 
+async function loadPurchaseSettlements(tx: Prisma.TransactionClient, purchaseIds: string[]) {
+  if (!purchaseIds.length) return new Map<string, { payments: any[]; incomingPaymentReallocations: any[]; supplierCreditApplications: any[] }>();
+  const payments = await tx.supplierPayment.findMany({ where: { purchaseId: { in: purchaseIds } }, select: { id: true, purchaseId: true, supplierId: true, branchId: true, paymentGroupId: true, amount: true } });
+  const paymentIds = payments.map((row) => row.id);
+  const paymentReversals = paymentIds.length ? await tx.supplierPaymentReversal.findMany({ where: { originalPaymentId: { in: paymentIds } }, select: { originalPaymentId: true, amount: true } }) : [];
+  const reallocations = await tx.supplierPaymentReallocation.findMany({ where: { targetPurchaseId: { in: purchaseIds } }, select: { id: true, targetPurchaseId: true, sourcePurchaseId: true, originalPaymentId: true, predecessorReallocationId: true, amount: true } });
+  const reallocationIds = reallocations.map((row) => row.id);
+  const reallocationReversals = reallocationIds.length ? await tx.supplierPaymentReallocationReversal.findMany({ where: { reallocationId: { in: reallocationIds } }, select: { reallocationId: true, amount: true } }) : [];
+  const originalPaymentIds = [...new Set(reallocations.map((row) => row.originalPaymentId))];
+  const originalPayments = originalPaymentIds.length ? await tx.supplierPayment.findMany({ where: { id: { in: originalPaymentIds } }, select: { id: true, paymentGroupId: true } }) : [];
+  const creditApplications = await tx.supplierCreditApplication.findMany({ where: { purchaseId: { in: purchaseIds } }, select: { id: true, purchaseId: true, amount: true } });
+  const creditApplicationIds = creditApplications.map((row) => row.id);
+  const creditApplicationReversals = creditApplicationIds.length ? await tx.supplierCreditApplicationReversal.findMany({ where: { applicationId: { in: creditApplicationIds } }, select: { applicationId: true } }) : [];
+  return new Map(purchaseIds.map((purchaseId) => [purchaseId, {
+    payments: payments.filter((row) => row.purchaseId === purchaseId).map((row) => ({ ...row, reversals: paymentReversals.filter((reversal) => reversal.originalPaymentId === row.id) })),
+    incomingPaymentReallocations: reallocations.filter((row) => row.targetPurchaseId === purchaseId).map((row) => ({ ...row, reversals: reallocationReversals.filter((reversal) => reversal.reallocationId === row.id), originalPayment: originalPayments.find((payment) => payment.id === row.originalPaymentId) ?? null })),
+    supplierCreditApplications: creditApplications.filter((row) => row.purchaseId === purchaseId).map((row) => ({ ...row, reversals: creditApplicationReversals.filter((reversal) => reversal.applicationId === row.id) })),
+  }]));
+}
+
 export async function calculatePurchaseCancellationPlan(tx: Prisma.TransactionClient, purchaseId: string, input: any) {
-  const purchase = await tx.purchase.findUnique({
+  const branch = await resolveDefaultBranch(tx);
+  const purchaseBase = await tx.purchase.findUnique({
     where: { id: purchaseId },
     select: {
-      id: true, supplierId: true, purchaseNumber: true, supplierInvoiceNumber: true, totalAmount: true, status: true,
-      items: { select: {
-        id: true, productId: true,
-        product: { select: { name: true } },
-        inventoryBatch: { select: { id: true, productId: true, purchaseItemId: true, source: true } },
-      } },
-      payments: { select: {
-        id: true, purchaseId: true, supplierId: true, paymentGroupId: true, amount: true,
-        reversals: { select: { amount: true } },
-        transferDecisions: { select: { wasTransferred: true } },
-      } },
-      incomingPaymentReallocations: { select: {
-        id: true, sourcePurchaseId: true, targetPurchaseId: true, originalPaymentId: true,
-        predecessorReallocationId: true, amount: true,
-        reversals: { select: { amount: true } },
-        originalPayment: { select: { id: true, paymentGroupId: true } },
-      } },
-      supplierCreditApplications: { where: { reversals: { none: {} } }, select: { id: true, amount: true } },
+      id: true, branchId: true, supplierId: true, purchaseNumber: true, supplierInvoiceNumber: true, totalAmount: true, status: true,
     },
   });
-  if (!purchase) throw new ApiError(404, "Purchase not found");
+  if (!purchaseBase) throw new ApiError(404, "Purchase not found");
+  const itemRows = await tx.purchaseItem.findMany({ where: { purchaseId }, select: { id: true, productId: true } });
+  const products = itemRows.length ? await tx.product.findMany({ where: { id: { in: [...new Set(itemRows.map((item) => item.productId))] } }, select: { id: true, name: true, branchId: true } }) : [];
+  const purchaseItemIds = itemRows.map((item) => item.id);
+  const batches = purchaseItemIds.length ? await tx.inventoryBatch.findMany({ where: { purchaseItemId: { in: purchaseItemIds } }, select: { id: true, productId: true, purchaseItemId: true, source: true } }) : [];
+  const settlementByPurchase = await loadPurchaseSettlements(tx, [purchaseId]);
+  const purchaseSettlement = settlementByPurchase.get(purchaseId)!;
+  const paymentIdsForSale = purchaseSettlement.payments.map((row: any) => row.id);
+  const paymentDecisions = paymentIdsForSale.length ? await tx.supplierPaymentTransferDecision.findMany({ where: { originalPaymentId: { in: paymentIdsForSale } }, select: { originalPaymentId: true, wasTransferred: true } }) : [];
+  const purchase = {
+    ...purchaseBase,
+    items: itemRows.map((item) => ({ ...item, product: products.find((product) => product.id === item.productId)!, inventoryBatch: batches.find((batch) => batch.purchaseItemId === item.id) ?? null })),
+    payments: purchaseSettlement.payments.map((payment: any) => ({ ...payment, transferDecisions: paymentDecisions.filter((decision) => decision.originalPaymentId === payment.id) })),
+    incomingPaymentReallocations: purchaseSettlement.incomingPaymentReallocations,
+    supplierCreditApplications: purchaseSettlement.supplierCreditApplications.filter((application: any) => application.reversals.length === 0),
+  };
+  if (purchase.branchId !== branch.id || purchase.items.some((item) => item.product.branchId !== branch.id || (item.inventoryBatch && item.inventoryBatch.productId !== item.productId))) throw new ApiError(409, "This purchase or its inventory does not belong to the configured branch");
   if (purchase.status !== "POSTED") throw new ApiError(409, "Only posted purchases can be cancelled");
   const blockers = purchaseCancellationBlockers(purchase);
   if (blockers.length) throw new ApiError(409, `Cannot cancel purchase: ${blockers.map((entry: any) => `${entry.productName} ${entry.reason}`).join(" ")}`);
@@ -41,7 +62,8 @@ export async function calculatePurchaseCancellationPlan(tx: Prisma.TransactionCl
   const paymentGroups = new Map<string, { key: string; paymentGroupId: string | null; paymentIds: string[]; targetPayments: typeof purchase.payments }>();
   for (const payment of purchase.payments) {
     const key = payment.paymentGroupId ? `group:${payment.paymentGroupId}` : `payment:${payment.id}`;
-    const group = paymentGroups.get(key) ?? { key, paymentGroupId: payment.paymentGroupId, paymentIds: [], targetPayments: [] };
+    const group: { key: string; paymentGroupId: string | null; paymentIds: string[]; targetPayments: typeof purchase.payments } =
+      paymentGroups.get(key) ?? { key, paymentGroupId: payment.paymentGroupId, paymentIds: [], targetPayments: [] };
     group.paymentIds.push(payment.id);
     group.targetPayments.push(payment);
     paymentGroups.set(key, group);
@@ -56,17 +78,19 @@ export async function calculatePurchaseCancellationPlan(tx: Prisma.TransactionCl
 
   const paymentGroupIds = [...new Set([...paymentGroups.values()].flatMap((group) => group.paymentGroupId ? [group.paymentGroupId] : []))];
   const standalonePaymentIds = [...new Set([...paymentGroups.values()].flatMap((group) => group.paymentGroupId ? [] : group.paymentIds))];
-  const groupRows = purchase.payments.length ? await tx.supplierPayment.findMany({
+  const groupRowsBase = purchase.payments.length ? await tx.supplierPayment.findMany({
     where: { OR: [
       ...(paymentGroupIds.length ? [{ paymentGroupId: { in: paymentGroupIds } }] : []),
       ...(standalonePaymentIds.length ? [{ id: { in: standalonePaymentIds } }] : []),
     ] },
     select: {
-      id: true, purchaseId: true, supplierId: true, paymentGroupId: true, amount: true,
-      reversals: { select: { amount: true } },
-      transferDecisions: { select: { wasTransferred: true } },
+      id: true, branchId: true, purchaseId: true, supplierId: true, paymentGroupId: true, amount: true,
     },
   }) : [];
+  const groupPaymentIds = groupRowsBase.map((row) => row.id);
+  const groupReversals = groupPaymentIds.length ? await tx.supplierPaymentReversal.findMany({ where: { originalPaymentId: { in: groupPaymentIds } }, select: { originalPaymentId: true, amount: true } }) : [];
+  const groupDecisions = groupPaymentIds.length ? await tx.supplierPaymentTransferDecision.findMany({ where: { originalPaymentId: { in: groupPaymentIds } }, select: { originalPaymentId: true, wasTransferred: true } }) : [];
+  const groupRows = groupRowsBase.map((row) => ({ ...row, reversals: groupReversals.filter((reversal) => reversal.originalPaymentId === row.id), transferDecisions: groupDecisions.filter((decision) => decision.originalPaymentId === row.id) }));
   const groupRowsByKey = new Map<string, typeof groupRows>();
   for (const payment of groupRows) {
     const key = payment.paymentGroupId ? `group:${payment.paymentGroupId}` : `payment:${payment.id}`;
@@ -74,7 +98,7 @@ export async function calculatePurchaseCancellationPlan(tx: Prisma.TransactionCl
   }
   for (const group of paymentGroups.values()) {
     const rows = groupRowsByKey.get(group.key) ?? [];
-    if (!rows.some((row) => group.paymentIds.includes(row.id)) || rows.some((row) => row.supplierId !== purchase.supplierId)) throw new ApiError(409, "Supplier payment allocations changed; refresh and try again");
+    if (!rows.some((row) => group.paymentIds.includes(row.id)) || rows.some((row) => row.supplierId !== purchase.supplierId || row.branchId !== purchase.branchId)) throw new ApiError(409, "Supplier payment allocations changed; refresh and try again");
     const existingDecisionValues = new Set(rows.flatMap((row) => row.transferDecisions.map((decision) => decision.wasTransferred)));
     if (existingDecisionValues.size > 1 || (existingDecisionValues.size === 1 && !existingDecisionValues.has(decisionByKey.get(group.key)!))) throw new ApiError(409, "This supplier payment group already has a different transfer decision");
   }
@@ -116,16 +140,15 @@ export async function calculatePurchaseCancellationPlan(tx: Prisma.TransactionCl
     if (requested.gt(availableByPayment.get(paymentId)!)) throw new ApiError(400, "Refund amounts cannot exceed the transferred amount currently allocated to this purchase");
   }
 
-  const targets = sources.length ? await tx.purchase.findMany({
-    where: { supplierId: purchase.supplierId, status: "POSTED", id: { not: purchaseId } },
+  const targetRows = sources.length ? await tx.purchase.findMany({
+    where: { branchId: purchase.branchId, supplierId: purchase.supplierId, status: "POSTED", id: { not: purchaseId } },
     orderBy: [{ purchaseDate: "asc" }, { createdAt: "asc" }, { id: "asc" }],
     select: {
       id: true, purchaseNumber: true, supplierInvoiceNumber: true, totalAmount: true,
-      payments: { select: { amount: true, reversals: { select: { amount: true } } } },
-      incomingPaymentReallocations: { select: { amount: true, reversals: { select: { amount: true } } } },
-      supplierCreditApplications: { select: { amount: true, reversals: { select: { id: true } } } },
     },
   }) : [];
+  const targetSettlementByPurchase = await loadPurchaseSettlements(tx, targetRows.map((row) => row.id));
+  const targets = targetRows.map((row) => ({ ...row, ...targetSettlementByPurchase.get(row.id)! }));
   const dueByPurchase = new Map(targets.map((target) => [target.id, supplierPurchaseSettlement(target).outstanding]));
   const reallocations: Array<{ originalPaymentId: string; predecessorReallocationId: string | null; targetPurchaseId: string; amount: Prisma.Decimal }> = [];
   const refundPendingByPaymentFinal = new Map<string, Prisma.Decimal>();

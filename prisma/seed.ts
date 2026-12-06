@@ -1,7 +1,6 @@
 import "dotenv/config";
 import bcrypt from "bcryptjs";
 import prisma from "../src/config/prisma.js";
-import { seedCanonicalUnits } from "./unit-catalog.js";
 
 try {
   // Validate admin environment variables
@@ -30,12 +29,9 @@ try {
     });
 
     console.info(`Initial admin ensured for ${email}`);
-
-    // 2. Ensure the canonical catalog without deleting existing units.
-    await seedCanonicalUnits(tx);
   });
 
-  console.info("Unit catalog seeded successfully.");
+  console.info("Initial administrator seeded successfully.");
 } catch (error) {
   console.error("Database seeding failed:", error);
   process.exitCode = 1;

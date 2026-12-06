@@ -11,6 +11,7 @@ import { CREDIT_BILL_CANCELLATION_TRANSACTION_TIMEOUT_MS, CREDIT_BILL_CANCELLATI
 import { synchronizeProductListingDefault } from "../products/product-default.js";
 import { DISPLAY_UNITS_BY_MEASUREMENT_TYPE } from "../../shared/quantity-display.js";
 import type { SmallQuantityMeasurementType } from "../../shared/quantity-display.js";
+import { resolveDefaultBranch } from "../../shared/branch.js";
 
 const dec = (n: Prisma.Decimal | number | string) => new Prisma.Decimal(n);
 type SaleCancellationInput = {
@@ -45,6 +46,21 @@ const totalQuantity = (rows: Array<{ quantity: number }>) =>
 const totalDiscount = (rows: Array<{ discountAmount: number }>) =>
   rows.reduce((total, row) => total.add(dec(row.discountAmount)), dec(0));
 
+async function saleResponseInTransaction(tx: Prisma.TransactionClient, saleId: string) {
+  const sale = await tx.sale.findUniqueOrThrow({ where: { id: saleId } });
+  const items = await tx.saleItem.findMany({
+    where: { saleId },
+    include: { product: { include: { unit: true } } },
+    orderBy: { id: "asc" },
+  });
+  const payments = await tx.customerPayment.findMany({
+    where: { saleId },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+  });
+  const coupon = await tx.coupon.findUnique({ where: { saleId } });
+  return { ...sale, items, payments, coupon };
+}
+
 export async function createSale(input: any, attempt = 0) {
   if (!Array.isArray(input.paymentAllocations))
     throw new ApiError(400, "Payment allocations are required to create a sale");
@@ -52,10 +68,11 @@ export async function createSale(input: any, attempt = 0) {
   try {
     return await prisma.$transaction(
     async (tx) => {
-      const priorSale = await tx.sale.findUnique({ where: { idempotencyKey: input.idempotencyKey }, include: { items: { include: { product: { include: { unit: true } } } }, payments: true, coupon: true } });
+      const branch = await resolveDefaultBranch(tx);
+      const priorSale = await tx.sale.findUnique({ where: { idempotencyKey: input.idempotencyKey }, select: { id: true, requestHash: true } });
       if (priorSale) {
         if (priorSale.requestHash !== requestHash) throw new ApiError(409, "This idempotency key was already used for a different sale");
-        return priorSale;
+        return saleResponseInTransaction(tx, priorSale.id);
       }
       const billDate = input.billDate ?? new Date();
       const dateKey = invoiceDateKey(billDate);
@@ -69,7 +86,7 @@ export async function createSale(input: any, attempt = 0) {
       const productIds = [...new Set<string>(input.items.map((item: any) => item.productId))];
       const batchIds = [...new Set<string>(input.items.map((item: any) => item.inventoryBatchId))];
       const products = await tx.product.findMany({
-        where: { id: { in: productIds }, active: true },
+        where: { id: { in: productIds }, active: true, branchId: branch.id },
         include: { unit: true },
       });
       if (products.length !== productIds.length)
@@ -97,7 +114,7 @@ export async function createSale(input: any, attempt = 0) {
       for (const row of input.items) {
         const product = productById.get(row.productId)!;
         const batch = batchById.get(row.inventoryBatchId)!;
-        if (batch.productId !== product.id)
+        if (batch.productId !== product.id || product.branchId !== branch.id)
           throw new ApiError(400, "Selected batch does not belong to the selected product");
         validateQuantity(row.quantity, product.unit);
         if (row.displayQuantity !== undefined) {
@@ -209,6 +226,7 @@ export async function createSale(input: any, attempt = 0) {
       }
       const sale = await tx.sale.create({
         data: {
+          branchId: branch.id,
           idempotencyKey: input.idempotencyKey,
           requestHash,
           invoiceNumber,
@@ -232,17 +250,13 @@ export async function createSale(input: any, attempt = 0) {
               }
             : {}),
         },
-        include: {
-          items: { include: { product: { include: { unit: true } } } },
-          payments: true,
-          coupon: true,
-        },
       });
       if (input.creditBill) {
         if (!sale.customerId)
           throw new ApiError(400, "A customer is required for a credit bill");
         await tx.customerCreditBill.create({
           data: {
+            branchId: sale.branchId,
             customerId: sale.customerId,
             saleId: sale.id,
             billNumber: input.creditBill.billNumber,
@@ -271,8 +285,8 @@ export async function createSale(input: any, attempt = 0) {
             if (await tx.customerPayment.findFirst({ where: { method: "COUPON", notes: `Coupon code: ${code}` }, select: { id: true } })) throw new ApiError(409, "This coupon code has already been used");
           } else notes = "Coupon payment (no code)";
         }
-        const payment = await tx.customerPayment.create({ data: { customerId: sale.customerId, saleId: sale.id, amount: value, method: allocation.method, paymentDate: billDate, notes } });
-        if (allocation.method === "STORE_CREDIT") await tx.customerStoreCreditTransaction.create({ data: { customerId: sale.customerId!, type: "DEBIT", amount: value, saleId: sale.id, paymentId: payment.id } });
+        const payment = await tx.customerPayment.create({ data: { branchId: sale.branchId, customerId: sale.customerId, saleId: sale.id, amount: value, method: allocation.method, paymentDate: billDate, notes } });
+        if (allocation.method === "STORE_CREDIT") await tx.customerStoreCreditTransaction.create({ data: { branchId: sale.branchId, customerId: sale.customerId!, type: "DEBIT", amount: value, saleId: sale.id, paymentId: payment.id } });
       }
       const paidAmount = allocations.filter((allocation) => allocation.method !== "CREDIT").reduce((total, allocation) => total.add(dec(allocation.amount)), dec(0));
       const fullyPaidAtSale = paidAmount.eq(totals.total);
@@ -280,7 +294,7 @@ export async function createSale(input: any, attempt = 0) {
         paymentStatus: fullyPaidAtSale ? "PAID" : paidAmount.isZero() ? "UNPAID" : "PARTIALLY_PAID",
         settledAt: fullyPaidAtSale ? billDate : null,
       } });
-      return tx.sale.findUniqueOrThrow({ where: { id: sale.id }, include: { items: { include: { product: { include: { unit: true } } } }, payments: true, coupon: true } });
+      return saleResponseInTransaction(tx, sale.id);
     },
     { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 15_000 },
     );
@@ -305,11 +319,13 @@ export async function createSale(input: any, attempt = 0) {
 export async function updateSaleCoupon(id: string, input: any) {
   return prisma.$transaction(
     async (tx) => {
+      const branch = await resolveDefaultBranch(tx);
       const sale = await tx.sale.findUnique({
         where: { id },
         include: { coupon: true, payments: true },
       });
       if (!sale) throw new ApiError(404, "Sale not found");
+      if (sale.branchId !== branch.id) throw new ApiError(409, "This sale does not belong to the configured branch");
       if (sale.status !== "POSTED")
         throw new ApiError(409, "Only posted sales can be updated");
       if (sale.payments.length)
@@ -362,27 +378,31 @@ export async function updateSaleCoupon(id: string, input: any) {
 export async function createPurchase(input: any, userId?: string) {
   const requestHash = createHash("sha256").update(JSON.stringify({ ...input, idempotencyKey: undefined })).digest("hex");
   try {
-    return await prisma.$transaction(
+    const purchaseId = await prisma.$transaction(
       async (tx) => {
+        const branch = await resolveDefaultBranch(tx);
         const duplicate = await tx.purchase.findUnique({
           where: { idempotencyKey: input.idempotencyKey },
-          include: { items: { include: { product: { include: { unit: true } }, inventoryBatch: true } }, payments: { include: { reversals: true } }, supplierCreditApplications: { include: { reversals: true } } },
+          select: { id: true, requestHash: true },
         });
         if (duplicate) {
           if (duplicate.requestHash && duplicate.requestHash !== requestHash)
             throw new ApiError(409, "This purchase request key was already used for different purchase details");
-          return duplicate;
+          return duplicate.id;
         }
 
         const productIds: string[] = [...new Set<string>(input.items.map((item: any) => item.productId))];
         const products = await tx.product.findMany({
-          where: { id: { in: productIds }, active: true }, include: { unit: true },
+          where: { id: { in: productIds }, active: true, branchId: branch.id },
         });
         if (products.length !== productIds.length)
           throw new ApiError(400, "One or more products are missing or inactive");
+        const units = await tx.unit.findMany({ where: { id: { in: [...new Set(products.map((product) => product.unitId))] } } });
+        const unitById = new Map(units.map((unit) => [unit.id, unit]));
+        const productsWithUnit = products.map((product) => ({ ...product, unit: unitById.get(product.unitId)! }));
         if (!(await tx.supplier.findFirst({ where: { id: input.supplierId, active: true }, select: { id: true } })))
           throw new ApiError(400, "Supplier is missing or inactive");
-        const productById = new Map<string, (typeof products)[number]>(products.map((p) => [p.id, p]));
+        const productById = new Map<string, (typeof productsWithUnit)[number]>(productsWithUnit.map((p) => [p.id, p]));
         let subtotal = dec(0);
         const purchaseLines = input.items.map((row: any) => {
           const product = productById.get(row.productId)!;
@@ -408,6 +428,7 @@ export async function createPurchase(input: any, userId?: string) {
           throw new ApiError(400, "Initial payment cannot exceed the final purchase total");
         const purchase = await tx.purchase.create({
         data: {
+          branchId: branch.id,
           idempotencyKey: input.idempotencyKey,
           requestHash,
           purchaseNumber: `PUR-${Date.now()}-${randomUUID().slice(0, 8).toUpperCase()}`,
@@ -419,7 +440,6 @@ export async function createPurchase(input: any, userId?: string) {
           totalAmount: totals.total,
           status: "POSTED",
         },
-        include: { payments: true },
       });
       for (const { product, rate, sellingRate, mrp, quantity, line } of purchaseLines) {
         const purchaseItem = await tx.purchaseItem.create({ data: {
@@ -439,6 +459,7 @@ export async function createPurchase(input: any, userId?: string) {
           currentStock: { increment: quantity }, purchaseRate: rate,
         } });
         await tx.stockMovement.create({ data: {
+          branchId: purchase.branchId,
           productId: product.id,
           inventoryBatchId: batch.id,
           type: "PURCHASE_RECEIPT",
@@ -462,12 +483,13 @@ export async function createPurchase(input: any, userId?: string) {
           notes: input.initialPayment.notes,
         });
       }
-      return tx.purchase.findUniqueOrThrow({ where: { id: purchase.id }, include: {
-        items: { include: { product: { include: { unit: true } }, inventoryBatch: true } }, payments: { include: { reversals: true } },
-        supplierCreditApplications: { include: { reversals: true } },
-      } });
+      return purchase.id;
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 15_000 },
     );
+    return prisma.purchase.findUniqueOrThrow({ where: { id: purchaseId }, include: {
+      items: { include: { product: { include: { unit: true } }, inventoryBatch: true } }, payments: { include: { reversals: true } },
+      supplierCreditApplications: { include: { reversals: true } },
+    } });
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && ["P2002", "P2034"].includes(error.code)) {
       const duplicate = await prisma.purchase.findUnique({ where: { idempotencyKey: input.idempotencyKey }, include: {
@@ -490,17 +512,28 @@ async function cancelSaleWithinTransaction(
   input: SaleCancellationInput,
   userId?: string,
 ) {
-      const sale = await tx.sale.findUnique({
-        where: { id },
-        include: {
-          items: { include: { product: { include: { unit: true } }, inventoryBatch: true } },
-          payments: true,
-          creditBill: { select: { id: true, createdAt: true } },
-          cancellation: { include: { refunds: true } },
-          returns: { select: { id: true, creditAppliedAmount: true } },
-        },
-      });
-      if (!sale) throw new ApiError(404, "Sale not found");
+      const saleBase = await tx.sale.findUnique({ where: { id } });
+      if (!saleBase) throw new ApiError(404, "Sale not found");
+      const items = await tx.saleItem.findMany({ where: { saleId: id } });
+      const products = items.length ? await tx.product.findMany({ where: { id: { in: [...new Set(items.map((item) => item.productId))] } }, select: { id: true, branchId: true } }) : [];
+      const inventoryBatches = items.length ? await tx.inventoryBatch.findMany({ where: { id: { in: [...new Set(items.flatMap((item) => item.inventoryBatchId ? [item.inventoryBatchId] : []))] } } }) : [];
+      const payments = await tx.customerPayment.findMany({ where: { saleId: id } });
+      const creditBill = await tx.customerCreditBill.findUnique({ where: { saleId: id }, select: { id: true, createdAt: true } });
+      const cancellationBase = await tx.saleCancellation.findUnique({ where: { saleId: id } });
+      const cancellationRefunds = cancellationBase ? await tx.saleRefund.findMany({ where: { cancellationId: cancellationBase.id } }) : [];
+      const returns = await tx.salesReturn.findMany({ where: { saleId: id }, select: { id: true, creditAppliedAmount: true } });
+      const productById = new Map(products.map((product) => [product.id, product]));
+      const inventoryBatchById = new Map(inventoryBatches.map((batch) => [batch.id, batch]));
+      const sale = {
+        ...saleBase,
+        items: items.map((item) => ({ ...item, product: productById.get(item.productId)!, inventoryBatch: item.inventoryBatchId ? inventoryBatchById.get(item.inventoryBatchId) ?? null : null })),
+        payments,
+        creditBill,
+        cancellation: cancellationBase ? { ...cancellationBase, refunds: cancellationRefunds } : null,
+        returns,
+      };
+      const branch = await resolveDefaultBranch(tx);
+      if (sale.branchId !== branch.id || sale.items.some((item) => item.product.branchId !== branch.id || (item.inventoryBatch && item.inventoryBatch.productId !== item.productId))) throw new ApiError(409, "This sale or its inventory does not belong to the configured branch");
       if (sale.status === "CANCELLED") {
         if (sale.cancellation) return sale;
         throw new ApiError(409, "This sale was already cancelled and has no cancellation audit record");
@@ -651,8 +684,10 @@ async function cancelSaleWithinTransaction(
         },
       });
       if (storeCreditPayments.length) {
-        await Promise.all(storeCreditDebits.map((debit) => tx.customerStoreCreditTransaction.create({
-          data: {
+        for (const debit of storeCreditDebits) {
+          await tx.customerStoreCreditTransaction.create({
+            data: {
+            branchId: sale.branchId,
             customerId: debit.customerId,
             type: "CREDIT",
             amount: debit.amount,
@@ -660,7 +695,8 @@ async function cancelSaleWithinTransaction(
             cancellationId: cancellation.id,
             reversalOfTransactionId: debit.id,
           },
-        })));
+          });
+        }
       }
       for (const [batchId, quantity] of quantitiesByBatch) {
         const batch = batches.get(batchId)!;
@@ -691,6 +727,7 @@ async function cancelSaleWithinTransaction(
           .filter(([batchId]) => batches.get(batchId)?.productId === productId);
         for (const [batchId, restoredQuantity] of productBatchIds) {
           stockMovements.push({
+            branchId: sale.branchId,
             productId,
             inventoryBatchId: batchId,
             type: "ADJUSTMENT",
@@ -752,8 +789,10 @@ export async function settleCreditBillRefund(
   userId?: string,
 ) {
   try { return await prisma.$transaction(async (tx) => {
-    const bill = await tx.customerCreditBill.findUnique({ where: { id: creditBillId }, select: { saleId: true } });
+    const branch = await resolveDefaultBranch(tx);
+    const bill = await tx.customerCreditBill.findUnique({ where: { id: creditBillId }, select: { branchId: true, saleId: true, sale: { select: { branchId: true } } } });
     if (!bill?.saleId) throw new ApiError(404, "Cancelled sales credit bill not found");
+    if (bill.branchId !== branch.id || bill.sale?.branchId !== branch.id) throw new ApiError(409, "This credit bill does not belong to the configured branch");
     const priorRefund = await tx.saleRefund.findUnique({ where: { idempotencyKey: input.idempotencyKey }, select: { id: true } });
     if (priorRefund) return { id: bill.saleId, duplicate: true };
     const cancellation = await tx.saleCancellation.findUnique({ where: { saleId: bill.saleId } });
@@ -828,16 +867,67 @@ export async function previewPurchaseCancellation(id: string, input: any) {
   }
 }
 
+async function loadPurchaseCancellationResponse(tx: Prisma.TransactionClient, purchaseId: string, cancellationId: string) {
+  const purchase = await tx.purchase.findUniqueOrThrow({ where: { id: purchaseId } });
+  const cancellation = await tx.purchaseCancellation.findUniqueOrThrow({ where: { id: cancellationId } });
+  const items = await tx.purchaseItem.findMany({ where: { purchaseId } });
+  const products = items.length ? await tx.product.findMany({ where: { id: { in: [...new Set(items.map((item) => item.productId))] } }, include: { unit: true } }) : [];
+  const batches = items.length ? await tx.inventoryBatch.findMany({ where: { purchaseItemId: { in: items.map((item) => item.id) } } }) : [];
+  const payments = await tx.supplierPayment.findMany({ where: { purchaseId } });
+  const paymentIds = payments.map((row) => row.id);
+  const paymentReversals = paymentIds.length ? await tx.supplierPaymentReversal.findMany({ where: { originalPaymentId: { in: paymentIds } } }) : [];
+  const reallocations = await tx.supplierPaymentReallocation.findMany({ where: { targetPurchaseId: purchaseId } });
+  const reallocationIds = reallocations.map((row) => row.id);
+  const reallocationReversals = reallocationIds.length ? await tx.supplierPaymentReallocationReversal.findMany({ where: { reallocationId: { in: reallocationIds } } }) : [];
+  const sourcePaymentIds = [...new Set(reallocations.map((row) => row.originalPaymentId))];
+  const sourcePayments = sourcePaymentIds.length ? await tx.supplierPayment.findMany({ where: { id: { in: sourcePaymentIds } } }) : [];
+  const creditApplications = await tx.supplierCreditApplication.findMany({ where: { purchaseId } });
+  const applicationIds = creditApplications.map((row) => row.id);
+  const applicationReversals = applicationIds.length ? await tx.supplierCreditApplicationReversal.findMany({ where: { applicationId: { in: applicationIds } } }) : [];
+
+  const paymentReversalsForCancellation = await tx.supplierPaymentReversal.findMany({ where: { cancellationId } });
+  const cancellationReallocations = await tx.supplierPaymentReallocation.findMany({ where: { cancellationId } });
+  const cancellationReallocationIds = cancellationReallocations.map((row) => row.id);
+  const cancellationReallocationReversals = cancellationReallocationIds.length ? await tx.supplierPaymentReallocationReversal.findMany({ where: { reallocationId: { in: cancellationReallocationIds } } }) : [];
+  const cancellationApplicationReversals = await tx.supplierCreditApplicationReversal.findMany({ where: { cancellationId } });
+  const refund = await tx.supplierRefund.findUnique({ where: { cancellationId } });
+  const refundAllocations = refund ? await tx.supplierRefundAllocation.findMany({ where: { refundId: refund.id } }) : [];
+  const refundPaymentIds = [...new Set(refundAllocations.map((row) => row.originalPaymentId))];
+  const refundPayments = refundPaymentIds.length ? await tx.supplierPayment.findMany({ where: { id: { in: refundPaymentIds } } }) : [];
+  const refundSettlements = refund ? await tx.supplierRefundSettlement.findMany({ where: { refundId: refund.id } }) : [];
+  const refundSettlementIds = refundSettlements.map((row) => row.id);
+  const refundLines = refundSettlementIds.length ? await tx.supplierRefundSettlementLine.findMany({ where: { settlementId: { in: refundSettlementIds } } }) : [];
+  const mappedRefund = refund ? { ...refund,
+    allocations: refundAllocations.map((row) => ({ ...row, originalPayment: refundPayments.find((payment) => payment.id === row.originalPaymentId)! })),
+    settlements: refundSettlements.map((row) => ({ ...row, lines: refundLines.filter((line) => line.settlementId === row.id) })),
+  } : null;
+  return {
+    ...purchase,
+    items: items.map((item) => ({ ...item, product: products.find((product) => product.id === item.productId)!, inventoryBatch: batches.find((batch) => batch.purchaseItemId === item.id) ?? null })),
+    payments: payments.map((row) => ({ ...row, reversals: paymentReversals.filter((reversal) => reversal.originalPaymentId === row.id) })),
+    incomingPaymentReallocations: reallocations.map((row) => ({ ...row, originalPayment: sourcePayments.find((payment) => payment.id === row.originalPaymentId)!, reversals: reallocationReversals.filter((reversal) => reversal.reallocationId === row.id) })),
+    supplierCreditApplications: creditApplications.map((row) => ({ ...row, reversals: applicationReversals.filter((reversal) => reversal.applicationId === row.id) })),
+    cancellation: {
+      ...cancellation,
+      paymentReversals: paymentReversalsForCancellation,
+      paymentReallocations: cancellationReallocations,
+      paymentReallocationReversals: cancellationReallocationReversals,
+      supplierCreditApplicationReversals: cancellationApplicationReversals,
+      supplierRefund: mappedRefund,
+    },
+  };
+}
+
 export async function cancelPurchase(id: string, input: any = {}, userId?: string) {
   if (!input.idempotencyKey || !input.previewToken) throw new ApiError(400, "Review the server-calculated cancellation summary before confirming");
   return prisma.$transaction(async (tx) => {
     const prior = await tx.purchaseCancellation.findUnique({
       where: { idempotencyKey: input.idempotencyKey },
-      include: { supplierRefund: { include: { settlements: { include: { lines: true } }, allocations: true } }, paymentReallocations: true, paymentReallocationReversals: true, paymentReversals: true },
+      select: { id: true, purchaseId: true },
     });
     if (prior) {
-      const priorPurchase = await tx.purchase.findUniqueOrThrow({ where: { id: prior.purchaseId } });
-      return { ...priorPurchase, status: "CANCELLED", cancellation: prior };
+      const priorResult = await loadPurchaseCancellationResponse(tx, prior.purchaseId, prior.id);
+      return { ...priorResult, status: "CANCELLED" };
     }
     const plan = await calculatePurchaseCancellationPlan(tx, id, input);
     if (input.previewToken !== plan.previewToken) throw new ApiError(409, "Payment allocations changed. Review the updated cancellation summary before confirming again.");
@@ -896,20 +986,10 @@ export async function cancelPurchase(id: string, input: any = {}, userId?: strin
         lines: { create: plan.refundNow.map((line: any) => ({ originalPaymentId: line.originalPaymentId, amount: new Prisma.Decimal(line.amount), method: line.method, reference: line.reference?.trim() || null })) },
       }] } : undefined,
     } });
-    const finalCancellation = await tx.purchaseCancellation.findUniqueOrThrow({ where: { id: cancellation.id }, include: {
-      paymentReversals: true, paymentReallocations: true, paymentReallocationReversals: true,
-      supplierRefund: { include: { settlements: { include: { lines: true } }, allocations: { include: { originalPayment: true } } } },
-      supplierCreditApplicationReversals: true,
-    } });
-    const responsePurchase = await tx.purchase.findUniqueOrThrow({ where: { id }, include: {
-      items: { include: { product: { include: { unit: true } }, inventoryBatch: true } },
-      payments: { include: { reversals: true } },
-      incomingPaymentReallocations: { include: { originalPayment: true, reversals: true } },
-      supplierCreditApplications: { include: { reversals: true } },
-    } });
+    const responsePurchase = await loadPurchaseCancellationResponse(tx, id, cancellation.id);
     const targetById = new Map(plan.targets.map((purchase) => [purchase.id, purchase]));
     return {
-      ...responsePurchase, status: "CANCELLED", supplierCreditApplications: [], cancellation: finalCancellation,
+      ...responsePurchase, status: "CANCELLED", supplierCreditApplications: [],
       reallocationSummary: plan.reallocations.map((row) => ({ ...row, amount: row.amount.toFixed(2), targetPurchaseNumber: targetById.get(row.targetPurchaseId)?.supplierInvoiceNumber || targetById.get(row.targetPurchaseId)?.purchaseNumber })),
       refundSummary: { receivedNow: plan.refundNowTotal.toFixed(2), pending: plan.refundPendingTotal.toFixed(2) },
     };

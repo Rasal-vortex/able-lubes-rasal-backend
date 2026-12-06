@@ -2,6 +2,7 @@ import { Prisma } from "../../../generated/prisma/client.js";
 import { prisma } from "../../config/prisma.js";
 import { ApiError } from "../../shared/errors.js";
 import { CREDIT_BILL_CANCELLATION_WINDOW_HOURS } from "../../config/env.js";
+import { resolveDefaultBranch } from "../../shared/branch.js";
 import { cancelCreditBillSale as cancelSaleForBill, settleCreditBillRefund as settleRefundForBill } from "../transactions/transaction.service.js";
 
 const decimal = (value: Prisma.Decimal | number | string) => new Prisma.Decimal(value);
@@ -121,23 +122,27 @@ export async function settleBillingCreditRefund(id: string, input: any, userId: 
 export async function createManualCreditBill(input: any) {
   const customer = await prisma.customer.findFirst({
     where: { id: input.customerId, active: true },
-    select: { id: true },
+    select: { id: true, name: true },
   });
   if (!customer) throw new ApiError(404, "Active customer not found");
 
   try {
-    const row = await prisma.customerCreditBill.create({
-      data: {
-        customerId: input.customerId,
-        billNumber: input.billNumber,
-        billDate: input.billDate,
-        dueDate: input.dueDate,
-        term: input.term,
-        billAmount: decimal(input.billAmount),
-        priorBalance: decimal(input.priorBalance ?? 0),
-        remarks: input.remarks,
-      },
-      include: creditBillInclude,
+    const row = await prisma.$transaction(async (tx) => {
+      const branch = await resolveDefaultBranch(tx);
+      const created = await tx.customerCreditBill.create({
+        data: {
+          branchId: branch.id,
+          customerId: input.customerId,
+          billNumber: input.billNumber,
+          billDate: input.billDate,
+          dueDate: input.dueDate,
+          term: input.term,
+          billAmount: decimal(input.billAmount),
+          priorBalance: decimal(input.priorBalance ?? 0),
+          remarks: input.remarks,
+        },
+      });
+      return { ...created, customer, sale: null, payments: [] };
     });
     return serializeCreditBill(row);
   } catch (error) {
@@ -149,11 +154,13 @@ export async function createManualCreditBill(input: any) {
 
 export async function recordManualCreditBillPayment(id: string, input: any) {
   return prisma.$transaction(async (tx) => {
+    const branch = await resolveDefaultBranch(tx);
     const bill = await tx.customerCreditBill.findUnique({
       where: { id },
       include: { sale: true, payments: { select: { amount: true } } },
     });
     if (!bill) throw new ApiError(404, "Credit bill not found");
+    if (bill.branchId !== branch.id || (bill.sale && bill.sale.branchId !== branch.id)) throw new ApiError(409, "This credit bill does not belong to the configured branch");
     if (bill.saleId) throw new ApiError(400, "Record payments against the linked sale");
     const paid = bill.payments.reduce((total, payment) => total.add(payment.amount), decimal(0));
     const outstanding = Prisma.Decimal.max(decimal(0), bill.billAmount.sub(paid));
@@ -179,11 +186,13 @@ export async function recordManualCreditBillPayment(id: string, input: any) {
 
 export async function deleteManualCreditBill(id: string) {
   return prisma.$transaction(async (tx) => {
+    const branch = await resolveDefaultBranch(tx);
     const bill = await tx.customerCreditBill.findUnique({
       where: { id },
-      select: { id: true, saleId: true },
+      select: { id: true, branchId: true, saleId: true },
     });
     if (!bill) throw new ApiError(404, "Credit bill not found");
+    if (bill.branchId !== branch.id) throw new ApiError(409, "This credit bill does not belong to the configured branch");
     if (bill.saleId) {
       throw new ApiError(409, "Credit bills linked to sales cannot be deleted here");
     }

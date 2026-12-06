@@ -115,6 +115,23 @@ enum SaleCostSource {
   LEGACY_ESTIMATE
 }
 
+model Branch {
+  id                       String                           @id @default(uuid()) @db.Uuid
+  name                     String
+  code                     String                           @unique
+  products                 Product[]
+  sales                    Sale[]
+  purchases                Purchase[]
+  expenses                 Expense[]
+  creditBills              CustomerCreditBill[]
+  stockMovements           StockMovement[]
+  customerPayments         CustomerPayment[]
+  supplierPayments         SupplierPayment[]
+  storeCreditTransactions  CustomerStoreCreditTransaction[]
+
+  @@map("branches")
+}
+
 model User {
   id              String           @id @default(uuid()) @db.Uuid
   name            String
@@ -152,6 +169,8 @@ model RefreshSession {
 
 model Product {
   id           String   @id @default(uuid()) @db.Uuid
+  branchId     String   @map("branch_id") @db.Uuid
+  branch       Branch   @relation(fields: [branchId], references: [id], onDelete: Restrict)
   name         String
   brandId      String   @map("brand_id") @db.Uuid
   unitId       String   @map("unit_id") @db.Uuid
@@ -172,6 +191,7 @@ model Product {
   updateOperations ProductUpdateOperation[]
 
   @@index([name])
+  @@index([branchId])
   @@index([brandId])
   @@index([unitId])
   @@map("products")
@@ -204,6 +224,8 @@ model Unit {
 
 model StockMovement {
   id          String            @id @default(uuid()) @db.Uuid
+  branchId    String            @map("branch_id") @db.Uuid
+  branch      Branch            @relation(fields: [branchId], references: [id], onDelete: Restrict)
   productId   String            @map("product_id") @db.Uuid
   product     Product           @relation(fields: [productId], references: [id], onDelete: Restrict)
   inventoryBatchId String?      @map("inventory_batch_id") @db.Uuid
@@ -221,6 +243,7 @@ model StockMovement {
   @@index([productId, createdAt])
   @@index([inventoryBatchId])
   @@index([createdById])
+  @@index([branchId])
   @@map("stock_movements")
 }
 
@@ -263,6 +286,8 @@ model Supplier {
 
 model Sale {
   id             String        @id @default(uuid()) @db.Uuid
+  branchId       String        @map("branch_id") @db.Uuid
+  branch         Branch        @relation(fields: [branchId], references: [id], onDelete: Restrict)
   idempotencyKey String?       @unique @map("idempotency_key") @db.Uuid
   requestHash    String?       @map("request_hash") @db.VarChar(64)
   invoiceNumber  String        @unique @map("invoice_number")
@@ -290,6 +315,7 @@ model Sale {
   @@index([customerId, billDate])
   @@index([status, billDate])
   @@index([settledAt])
+  @@index([branchId])
   @@map("sales")
 }
 
@@ -346,6 +372,8 @@ model SaleItem {
 
 model CustomerPayment {
   id          String        @id @default(uuid()) @db.Uuid
+  branchId    String        @map("branch_id") @db.Uuid
+  branch      Branch        @relation(fields: [branchId], references: [id], onDelete: Restrict)
   idempotencyKey String?    @unique @map("idempotency_key") @db.Uuid
   customerId  String?       @map("customer_id") @db.Uuid
   customer    Customer?     @relation(fields: [customerId], references: [id], onDelete: Restrict)
@@ -362,6 +390,7 @@ model CustomerPayment {
 
   @@index([customerId, paymentDate])
   @@index([saleId])
+  @@index([branchId])
   @@map("customer_payments")
 }
 
@@ -481,6 +510,8 @@ model SalesReturnSettlement {
 
 model CustomerStoreCreditTransaction {
   id            String                  @id @default(uuid()) @db.Uuid
+  branchId      String                  @map("branch_id") @db.Uuid
+  branch        Branch                  @relation(fields: [branchId], references: [id], onDelete: Restrict)
   customerId    String                  @map("customer_id") @db.Uuid
   customer      Customer                @relation(fields: [customerId], references: [id], onDelete: Restrict)
   type          CustomerStoreCreditType
@@ -501,11 +532,14 @@ model CustomerStoreCreditTransaction {
   @@index([customerId, createdAt])
   @@index([saleId])
   @@index([cancellationId])
+  @@index([branchId])
   @@map("customer_store_credit_transactions")
 }
 
 model CustomerCreditBill {
   id           String                      @id @default(uuid()) @db.Uuid
+  branchId     String                      @map("branch_id") @db.Uuid
+  branch       Branch                      @relation(fields: [branchId], references: [id], onDelete: Restrict)
   customerId   String                      @map("customer_id") @db.Uuid
   customer     Customer                    @relation(fields: [customerId], references: [id], onDelete: Restrict)
   saleId       String?                     @unique @map("sale_id") @db.Uuid
@@ -521,6 +555,7 @@ model CustomerCreditBill {
   payments     CustomerCreditBillPayment[]
 
   @@index([customerId, billDate])
+  @@index([branchId])
   @@map("customer_credit_bills")
 }
 
@@ -540,6 +575,8 @@ model CustomerCreditBillPayment {
 
 model Purchase {
   id                    String         @id @default(uuid()) @db.Uuid
+  branchId              String         @map("branch_id") @db.Uuid
+  branch                Branch         @relation(fields: [branchId], references: [id], onDelete: Restrict)
   idempotencyKey        String?        @unique @map("idempotency_key") @db.Uuid
   requestHash           String?        @map("request_hash") @db.VarChar(64)
   purchaseNumber        String         @unique @map("purchase_number")
@@ -563,6 +600,7 @@ model Purchase {
 
   @@index([supplierId, purchaseDate])
   @@index([status, purchaseDate])
+  @@index([branchId])
   @@map("purchases")
 }
 
@@ -623,6 +661,8 @@ model ProductUpdateOperation {
 
 model SupplierPayment {
   id             String        @id @default(uuid()) @db.Uuid
+  branchId       String        @map("branch_id") @db.Uuid
+  branch         Branch        @relation(fields: [branchId], references: [id], onDelete: Restrict)
   idempotencyKey String?       @unique @map("idempotency_key") @db.Uuid
   requestHash    String?       @map("request_hash") @db.VarChar(64)
   supplierId     String        @map("supplier_id") @db.Uuid
@@ -646,6 +686,7 @@ model SupplierPayment {
   @@index([supplierId, paymentDate])
   @@index([purchaseId])
   @@index([paymentGroupId])
+  @@index([branchId])
   @@map("supplier_payments")
 }
 
@@ -883,6 +924,8 @@ model SupplierRefundSettlementLine {
 
 model Expense {
   id            String         @id @default(uuid()) @db.Uuid
+  branchId      String         @map("branch_id") @db.Uuid
+  branch        Branch         @relation(fields: [branchId], references: [id], onDelete: Restrict)
   description   String
   category      String
   amount        Decimal        @db.Decimal(12, 2)
@@ -893,5 +936,6 @@ model Expense {
   updatedAt     DateTime       @updatedAt @map("updated_at")
 
   @@index([expenseDate, category])
+  @@index([branchId])
   @@map("expenses")
 }
