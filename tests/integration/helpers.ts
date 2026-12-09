@@ -33,7 +33,8 @@ export async function apiRequest<T = any>(baseUrl: string, path: string, options
     },
     body: options.body === undefined ? undefined : JSON.stringify(options.body),
   });
-  return { response, body: await response.json() as T };
+  const responseText = await response.text();
+  return { response, body: (responseText ? JSON.parse(responseText) : undefined) as T };
 }
 
 export async function loginAsTestAdmin(baseUrl: string) {

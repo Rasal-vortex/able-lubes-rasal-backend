@@ -6,11 +6,12 @@ import {
   createCouponSchema,
   updateCouponSchema,
 } from "./coupon.schema.js";
-import { authenticate } from "../../middlewares/auth.js";
+import { authenticate, authorize } from "../../middlewares/auth.js";
 import { validate } from "../../shared/validate.js";
 
 const router = Router();
 router.use(authenticate);
+router.use(authorize("ADMIN"));
 router.get("/", validate("query", couponListSchema), c.list);
 router.get("/redemptions", c.redemptions);
 router.get("/:id", validate("params", couponIdSchema), c.get);
