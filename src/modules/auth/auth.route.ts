@@ -6,7 +6,7 @@ import { authenticate, authorize } from "../../middlewares/auth.js";
 import { rateLimit } from "express-rate-limit";
 const router = Router();
 const loginRateLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
+  windowMs: 5 * 60 * 1000,
   limit: 20,
   standardHeaders: "draft-8",
   legacyHeaders: false,
