@@ -173,4 +173,56 @@ describe("sales billing, pricing, tenders, and unit conversions", () => {
     const batch = await prisma.inventoryBatch.findUnique({ where: { id: product.batchId }, select: { remainingQuantity: true } });
     expect(batch?.remainingQuantity.toString()).toBe("10");
   });
+
+  it("keeps same-selling-rate batches distinct by MRP while preserving manual overrides and sale snapshots", async () => {
+    const product = products.get("standard")!;
+    const newBatchKey = `same-rate-no-mrp-${suffix}`;
+    const edited = await apiRequest<any>(baseUrl, `/products/${product.id}`, { method: "PATCH", token, body: {
+      idempotencyKey: randomUUID(), batchPricing: {
+        updates: [],
+        additions: [{ clientKey: newBatchKey, quantity: 3, purchaseRate: 200, sellingRate: 400, mrp: null }],
+        defaultBatchKey: product.batchId,
+      },
+    } });
+    expect(edited.response.status).toBe(200);
+    const noMrpBatch = edited.body.data.batches.find((batch: any) => batch.mrp === null);
+    expect(noMrpBatch).toBeTruthy();
+    expect(noMrpBatch.sellingRate).toBe("400");
+    const configuredBatch = edited.body.data.batches.find((batch: any) => batch.id === product.batchId);
+    expect(configuredBatch.sellingRate).toBe("400");
+    expect(configuredBatch.mrp).toBe("500");
+
+    const aboveMrp = await createSale({ productKey: "standard", batchId: product.batchId, quantity: 1, rate: 600, allocations: [{ method: "CASH", amount: 600 }] });
+    expect(Number(aboveMrp.items[0].unitSellingPrice)).toBe(600);
+    expect(aboveMrp.items[0].historicalMrpSnapshot).toBe("500");
+    expect(Number(aboveMrp.items[0].historicalCostSnapshot)).toBe(200);
+
+    const belowConfiguredRate = await createSale({ productKey: "standard", batchId: noMrpBatch.id, quantity: 1, rate: 350, allocations: [{ method: "CASH", amount: 350 }] });
+    const saleItem = await prisma.saleItem.findFirstOrThrow({ where: { saleId: belowConfiguredRate.id } });
+    expect(Number(saleItem.unitSellingPrice)).toBe(350);
+    expect(saleItem.historicalMrpSnapshot).toBeNull();
+    expect(Number(saleItem.historicalCostSnapshot)).toBe(200);
+
+    const batchPriceEdit = await apiRequest<any>(baseUrl, `/products/${product.id}`, { method: "PATCH", token, body: {
+      idempotencyKey: randomUUID(), batchPricing: {
+        updates: [{ id: noMrpBatch.id, mrp: 400 }], additions: [], defaultBatchKey: product.batchId,
+      },
+    } });
+    expect(batchPriceEdit.response.status).toBe(200);
+    expect((await prisma.saleItem.findUniqueOrThrow({ where: { id: saleItem.id }, select: { historicalMrpSnapshot: true } })).historicalMrpSnapshot).toBeNull();
+
+    const returned = await apiRequest<any>(baseUrl, `/sales/${belowConfiguredRate.id}/returns`, { method: "POST", token, body: {
+      idempotencyKey: randomUUID(), reason: "MRP snapshot and batch restoration", settlementType: "REFUND",
+      items: [{ saleItemId: saleItem.id, quantity: 1 }], refunds: [{ amount: 350, method: "CASH" }],
+    } });
+    expect(returned.response.status, JSON.stringify(returned.body)).toBe(201);
+    const [restoredBatch, productAfterReturn] = await Promise.all([
+      prisma.inventoryBatch.findUniqueOrThrow({ where: { id: noMrpBatch.id }, select: { remainingQuantity: true, mrp: true } }),
+      prisma.product.findUniqueOrThrow({ where: { id: product.id }, select: { currentStock: true } }),
+    ]);
+    expect(restoredBatch.remainingQuantity.toString()).toBe("3");
+    expect(restoredBatch.mrp?.toString()).toBe("400");
+    expect(productAfterReturn.currentStock.toString()).toBe("12");
+    expect((await prisma.saleItem.findUniqueOrThrow({ where: { id: saleItem.id }, select: { historicalMrpSnapshot: true } })).historicalMrpSnapshot).toBeNull();
+  });
 });

@@ -198,4 +198,36 @@ describe("purchase receipt and supplier payment workflows", () => {
     expect(finalRefund.settlements).toHaveLength(2);
     expect(finalRefund.settlements.flatMap((row) => row.lines).reduce((total, line) => total + Number(line.amount), 0)).toBe(Number(finalRefund.amount));
   });
+
+  it("validates purchase MRP against the new batch selling rate and accepts missing MRP", async () => {
+    const configured = await apiRequest<any>(baseUrl, `/products/${ids.productId}`, {
+      method: "PATCH", token, body: { sellingPrice: 800, mrp: 800 },
+    });
+    expect(configured.response.status).toBe(200);
+
+    const equalToNewRate = await apiRequest<any>(baseUrl, "/purchases", { method: "POST", token, body: {
+      idempotencyKey: randomUUID(), supplierId: ids.supplierId,
+      supplierInvoiceNumber: `MRP-EQUAL-${suffix}`,
+      items: [{ productId: ids.productId, quantity: 1, supplierRate: 300, sellingRate: 600, mrp: 600 }],
+    } });
+    expect(equalToNewRate.response.status, JSON.stringify(equalToNewRate.body)).toBe(201);
+    purchaseIds.push(equalToNewRate.body.data.id);
+    expect(equalToNewRate.body.data.items[0].inventoryBatch.mrp).toBe("600");
+    expect(equalToNewRate.body.data.items[0].inventoryBatch.sellingRate).toBe("600");
+
+    const reconfigured = await apiRequest<any>(baseUrl, `/products/${ids.productId}`, {
+      method: "PATCH", token, body: { sellingPrice: 800, mrp: 800 },
+    });
+    expect(reconfigured.response.status).toBe(200);
+    const withoutMrp = await apiRequest<any>(baseUrl, "/purchases", { method: "POST", token, body: {
+      idempotencyKey: randomUUID(), supplierId: ids.supplierId,
+      supplierInvoiceNumber: `MRP-NULL-${suffix}`,
+      items: [{ productId: ids.productId, quantity: 1, supplierRate: 310, sellingRate: 620 }],
+    } });
+    expect(withoutMrp.response.status, JSON.stringify(withoutMrp.body)).toBe(201);
+    purchaseIds.push(withoutMrp.body.data.id);
+    expect(withoutMrp.body.data.items[0].inventoryBatch.mrp).toBeNull();
+    const storedBatch = await prisma.inventoryBatch.findUniqueOrThrow({ where: { id: withoutMrp.body.data.items[0].inventoryBatch.id }, select: { mrp: true } });
+    expect(storedBatch.mrp).toBeNull();
+  });
 });

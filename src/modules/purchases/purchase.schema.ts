@@ -16,10 +16,15 @@ const purchaseLineSchema = z.object({
     ),
   supplierRate: z.coerce.number().finite().min(0.01).max(9999999999.99),
   sellingRate: z.coerce.number().finite().min(0.01).max(9999999999.99),
-  mrp: z.coerce.number().finite().min(0).max(9999999999.99).nullable().optional(),
+  mrp: z.coerce.number()
+    .finite("Enter a valid MRP or leave it blank.")
+    .max(9999999999.99, "Enter a valid MRP or leave it blank.")
+    .refine((value) => value >= 0.01, "Enter a valid MRP or leave it blank.")
+    .refine((value) => Number.isInteger(value * 100), "Enter a valid MRP or leave it blank.")
+    .nullable().optional(),
 }).superRefine((item, ctx) => {
-  if (item.mrp != null && item.mrp <= item.sellingRate) {
-    ctx.addIssue({ code: "custom", path: ["mrp"], message: "MRP must be greater than selling rate" });
+  if (item.mrp != null && item.mrp < item.sellingRate) {
+    ctx.addIssue({ code: "custom", path: ["mrp"], message: "MRP cannot be lower than the selling price." });
   }
 });
 export const createPurchaseSchema = z.object({

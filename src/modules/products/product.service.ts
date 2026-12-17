@@ -186,10 +186,10 @@ export async function updateProduct(id: string, data: any, userId?: string, user
         const mrp = requestedProductData.mrp !== undefined ? requestedProductData.mrp : product.mrp;
         if (
           (requestedProductData.mrp !== undefined || requestedProductData.sellingPrice !== undefined) &&
-          mrp != null &&
-          Number(mrp) <= Number(sellingPrice)
+          mrp != null && Number(mrp) > 0 &&
+          Number(mrp) < Number(sellingPrice)
         )
-          throw new ApiError(400, "MRP must be greater than selling price");
+          throw new ApiError(400, "MRP cannot be lower than the selling price.");
         if (
           requestedProductData.brandId && requestedProductData.brandId !== product.brandId &&
           !(await tx.brand.findFirst({ where: { id: requestedProductData.brandId, active: true }, select: { id: true } }))
@@ -254,8 +254,8 @@ export async function updateProduct(id: string, data: any, userId?: string, user
 
             const nextSellingRate = change.sellingRate === undefined ? existing.sellingRate : new Prisma.Decimal(change.sellingRate);
             const nextMrp = change.mrp === undefined ? existing.mrp : change.mrp == null ? null : new Prisma.Decimal(change.mrp);
-            if (nextMrp != null && nextMrp.lte(nextSellingRate))
-              throw new ApiError(400, "Batch MRP must be greater than its selling price");
+            if (nextMrp != null && nextMrp.gt(0) && nextMrp.lt(nextSellingRate))
+              throw new ApiError(400, "MRP cannot be lower than the selling price.");
             const nextRemaining = requestedQuantity ?? existing.remainingQuantity;
             const delta = existing.remainingQuantity.sub(nextRemaining);
             const batchData: Record<string, unknown> = {};

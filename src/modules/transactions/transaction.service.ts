@@ -410,8 +410,8 @@ export async function createPurchase(input: any, userId?: string) {
           const rate = dec(row.supplierRate);
           const sellingRate = dec(row.sellingRate);
           const mrp = row.mrp === undefined || row.mrp === null ? row.mrp : dec(row.mrp);
-          if (mrp != null && mrp.lte(product.sellingPrice))
-            throw new ApiError(400, "MRP must be greater than the product's configured selling price");
+          if (mrp != null && mrp.lt(sellingRate))
+            throw new ApiError(400, "MRP cannot be lower than the selling price.");
           const quantity = dec(row.quantity);
           const line = calculateLine(rate, quantity);
           subtotal = subtotal.add(line.subtotal);

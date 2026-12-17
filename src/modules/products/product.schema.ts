@@ -13,7 +13,12 @@ const nonNegativeQuantity = z.union([
   z.number().finite(),
   z.string().trim().regex(/^\d+(\.\d+)?$/),
 ]).refine((value) => Number(value) >= 0 && Number(value) <= 999999999, "Quantity must be non-negative and within the supported range");
-const batchMrp = money.nullable().optional();
+const mrpRate = z.coerce.number()
+  .finite("Enter a valid MRP or leave it blank.")
+  .max(9999999999.99, "Enter a valid MRP or leave it blank.")
+  .refine((value) => value >= 0.01, "Enter a valid MRP or leave it blank.")
+  .refine((value) => Number.isInteger(value * 100), "Enter a valid MRP or leave it blank.");
+const batchMrp = mrpRate.nullable().optional();
 const newBatchSchema = z.object({
   clientKey: z.string().trim().min(1).max(80).optional(),
   quantity,
@@ -42,7 +47,7 @@ const productFields = z.object({
   unitId: z.uuid(),
   purchaseRate: money.min(0.01),
   sellingPrice: money,
-  mrp: money.nullable().optional(),
+  mrp: batchMrp,
   qty: nonNegativeQuantity.default(0),
   active: z.boolean().optional(),
 });
@@ -57,8 +62,8 @@ export const createProductSchema = productFields.extend({
       ctx.addIssue({ code: "custom", path: ["batches"], message: "Batch references must be unique" });
     }
     for (const [index, batch] of product.batches.entries()) {
-      if (batch.mrp != null && batch.mrp <= batch.sellingRate) {
-        ctx.addIssue({ code: "custom", path: ["batches", index, "mrp"], message: "MRP must be greater than selling price" });
+      if (batch.mrp != null && batch.mrp < batch.sellingRate) {
+        ctx.addIssue({ code: "custom", path: ["batches", index, "mrp"], message: "MRP cannot be lower than the selling price." });
       }
     }
     const batchTotal = product.batches.reduce((sum, batch) => sum + Number(batch.quantity), 0);
@@ -66,8 +71,8 @@ export const createProductSchema = productFields.extend({
       ctx.addIssue({ code: "custom", path: ["qty"], message: "Initial stock must equal the sum of batch quantities" });
     }
   }
-  if (product.mrp != null && product.mrp <= product.sellingPrice) {
-    ctx.addIssue({ code: "custom", path: ["mrp"], message: "MRP must be greater than selling price" });
+  if (product.mrp != null && product.mrp < product.sellingPrice) {
+    ctx.addIssue({ code: "custom", path: ["mrp"], message: "MRP cannot be lower than the selling price." });
   }
 });
 const batchPricingSchema = z.object({
@@ -84,13 +89,13 @@ const batchPricingSchema = z.object({
     ctx.addIssue({ code: "custom", path: ["additions"], message: "New batch references must be unique" });
   }
   for (const [index, batch] of batchPricing.updates.entries()) {
-    if (batch.mrp != null && batch.sellingRate !== undefined && batch.mrp <= batch.sellingRate) {
-      ctx.addIssue({ code: "custom", path: ["updates", index, "mrp"], message: "MRP must be greater than selling price" });
+    if (batch.mrp != null && batch.sellingRate !== undefined && batch.mrp < batch.sellingRate) {
+      ctx.addIssue({ code: "custom", path: ["updates", index, "mrp"], message: "MRP cannot be lower than the selling price." });
     }
   }
   for (const [index, batch] of batchPricing.additions.entries()) {
-    if (batch.mrp != null && batch.mrp <= batch.sellingRate) {
-      ctx.addIssue({ code: "custom", path: ["additions", index, "mrp"], message: "MRP must be greater than selling price" });
+    if (batch.mrp != null && batch.mrp < batch.sellingRate) {
+      ctx.addIssue({ code: "custom", path: ["additions", index, "mrp"], message: "MRP cannot be lower than the selling price." });
     }
   }
 });
@@ -105,9 +110,9 @@ export const updateProductSchema = productFields
     if (
       product.mrp != null &&
       product.sellingPrice !== undefined &&
-      product.mrp <= product.sellingPrice
+      product.mrp < product.sellingPrice
     ) {
-      ctx.addIssue({ code: "custom", path: ["mrp"], message: "MRP must be greater than selling price" });
+      ctx.addIssue({ code: "custom", path: ["mrp"], message: "MRP cannot be lower than the selling price." });
     }
   });
 export const productListSchema = paginationSchema.extend({

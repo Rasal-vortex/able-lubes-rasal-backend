@@ -90,12 +90,12 @@ export function openingStockProductPayload(input: {
   quantity?: number;
   purchaseRate?: number;
   sellingRate?: number;
-  mrp?: number;
+  mrp?: number | null;
 }) {
   const quantity = input.quantity ?? 3;
   const purchaseRate = input.purchaseRate ?? 300;
   const sellingRate = input.sellingRate ?? 400;
-  const mrp = input.mrp ?? 500;
+  const mrp = input.mrp === undefined ? 500 : input.mrp;
   return {
     name: input.name,
     brandId: input.brandId,
@@ -118,7 +118,7 @@ export function openingStockProductPayload(input: {
 export async function createEmptyProductFixture(
   baseUrl: string,
   token: string,
-  input: { name: string; brandId: string; unitId: string; purchaseRate?: number; sellingRate?: number; mrp?: number },
+  input: { name: string; brandId: string; unitId: string; purchaseRate?: number; sellingRate?: number; mrp?: number | null },
 ) {
   const { response, body } = await apiRequest<any>(baseUrl, "/products", {
     method: "POST",
@@ -129,7 +129,7 @@ export async function createEmptyProductFixture(
       unitId: input.unitId,
       purchaseRate: input.purchaseRate ?? 300,
       sellingPrice: input.sellingRate ?? 400,
-      mrp: input.mrp ?? 500,
+      mrp: input.mrp === undefined ? 500 : input.mrp,
       qty: 0,
     },
   });
