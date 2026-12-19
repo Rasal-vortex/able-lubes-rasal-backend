@@ -94,6 +94,64 @@ describe("sales billing, pricing, tenders, and unit conversions", () => {
     expect(saved?.branchId).toBe(branch?.id);
     expect(batch?.remainingQuantity.toString()).toBe("8");
     expect(product?.currentStock.toString()).toBe("8");
+
+    const batchPriceEdit = await apiRequest<any>(baseUrl, `/products/${products.get("standard")!.id}`, {
+      method: "PATCH", token,
+      body: { idempotencyKey: randomUUID(), batchPricing: {
+        updates: [{ id: products.get("standard")!.batchId, sellingRate: 450, mrp: 550 }],
+        additions: [], defaultBatchKey: products.get("standard")!.batchId,
+      } },
+    });
+    expect(batchPriceEdit.response.status).toBe(200);
+    const historicalItem = await prisma.saleItem.findFirstOrThrow({ where: { saleId: sale.id } });
+    expect(historicalItem.unitSellingPrice.toString()).toBe("500");
+    expect(historicalItem.batchSellingPriceSnapshot.toString()).toBe("400");
+    expect(historicalItem.historicalCostSnapshot.toString()).toBe("200");
+    const editedBatch = await prisma.inventoryBatch.findUniqueOrThrow({ where: { id: products.get("standard")!.batchId } });
+    expect(editedBatch.sellingRate.toString()).toBe("450");
+    expect(editedBatch.purchaseRate.toString()).toBe("200");
+  });
+
+  it("keeps sold-out batch history, rejects further billing, and restores the same batch on sale cancellation", async () => {
+    const product = products.get("standard")!;
+    const sale = await createSale({ productKey: "standard", quantity: 10, rate: 400, allocations: [{ method: "CASH", amount: 4000 }] });
+    const [soldBatch, soldProduct, salesMovements] = await Promise.all([
+      prisma.inventoryBatch.findUniqueOrThrow({ where: { id: product.batchId } }),
+      prisma.product.findUniqueOrThrow({ where: { id: product.id } }),
+      prisma.stockMovement.findMany({ where: { productId: product.id, direction: "OUT" } }),
+    ]);
+    expect(soldBatch.status).toBe("DEPLETED");
+    expect(soldBatch.remainingQuantity.toString()).toBe("0");
+    expect(soldProduct.currentStock.toString()).toBe("0");
+    expect(salesMovements).toHaveLength(0);
+    expect(await prisma.saleItem.count({ where: { saleId: sale.id, inventoryBatchId: product.batchId } })).toBe(1);
+
+    const unavailableSale = await apiRequest<any>(baseUrl, "/sales", { method: "POST", token, body: {
+      idempotencyKey: randomUUID(), discountAmount: 0, paymentAllocations: [{ method: "CASH", amount: 400 }],
+      items: [{ productId: product.id, inventoryBatchId: product.batchId, quantity: 1, unitSellingPrice: 400, discountAmount: 0 }],
+    } });
+    expect(unavailableSale.response.status).toBe(409);
+    const deleted = await apiRequest<any>(baseUrl, `/products/${product.id}/batches/${product.batchId}`, {
+      method: "DELETE", token, body: { confirmErroneousOpeningStock: true },
+    });
+    expect(deleted.response.status).toBe(409);
+    expect(await prisma.inventoryBatch.count({ where: { id: product.batchId } })).toBe(1);
+
+    const cancelled = await apiRequest<any>(baseUrl, `/sales/${sale.id}/cancel`, { method: "POST", token, body: {
+      reason: "Batch history cancellation regression", refundMode: "PENDING", refunds: [],
+    } });
+    expect(cancelled.response.status).toBe(200);
+    const [restoredBatch, restoredProduct, returnMovements] = await Promise.all([
+      prisma.inventoryBatch.findUniqueOrThrow({ where: { id: product.batchId } }),
+      prisma.product.findUniqueOrThrow({ where: { id: product.id } }),
+      prisma.stockMovement.findMany({ where: { productId: product.id, direction: "IN", type: "ADJUSTMENT" } }),
+    ]);
+    expect(restoredBatch.id).toBe(product.batchId);
+    expect(restoredBatch.status).toBe("ACTIVE");
+    expect(restoredBatch.remainingQuantity.toString()).toBe("10");
+    expect(restoredProduct.currentStock.toString()).toBe("10");
+    expect(returnMovements).toHaveLength(1);
+    expect(returnMovements[0].inventoryBatchId).toBe(product.batchId);
   });
 
   it("deducts from the selected batch and snapshots that batch's distinct purchase cost", async () => {
@@ -176,6 +234,9 @@ describe("sales billing, pricing, tenders, and unit conversions", () => {
 
   it("keeps same-selling-rate batches distinct by MRP while preserving manual overrides and sale snapshots", async () => {
     const product = products.get("standard")!;
+    const initialBatch = await prisma.inventoryBatch.findUniqueOrThrow({ where: { id: product.batchId } });
+    expect([initialBatch.receivedQuantity.toString(), initialBatch.purchaseRate.toString(), initialBatch.sellingRate.toString(), initialBatch.mrp?.toString() ?? null])
+      .toEqual(["10", "200", "400", "500"]);
     const newBatchKey = `same-rate-no-mrp-${suffix}`;
     const edited = await apiRequest<any>(baseUrl, `/products/${product.id}`, { method: "PATCH", token, body: {
       idempotencyKey: randomUUID(), batchPricing: {
@@ -185,6 +246,7 @@ describe("sales billing, pricing, tenders, and unit conversions", () => {
       },
     } });
     expect(edited.response.status).toBe(200);
+    expect(edited.body.data.batches).toHaveLength(2);
     const noMrpBatch = edited.body.data.batches.find((batch: any) => batch.mrp === null);
     expect(noMrpBatch).toBeTruthy();
     expect(noMrpBatch.sellingRate).toBe("400");

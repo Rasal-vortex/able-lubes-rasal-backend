@@ -107,6 +107,14 @@ describe("batch-aware stock adjustments", () => {
         productId,
         quantity: 1,
         direction: "IN",
+        inventoryBatchId: productId,
+      }).success,
+    ).toBe(false);
+    expect(
+      adjustmentSchema.safeParse({
+        productId,
+        quantity: 1,
+        direction: "IN",
         purchaseRate: 0,
         sellingRate: 500,
       }).success,
@@ -155,6 +163,22 @@ describe("batch-aware stock adjustments", () => {
     expect(state.movementCreate.mock.calls[0][0].data.inventoryBatchId).toBe(
       "batch-new",
     );
+  });
+
+  it("rejects adding stock to an existing batch without changing stock or creating movements", async () => {
+    await expect(
+      createAdjustment(
+        { productId: "product-1", quantity: 2, direction: "IN", inventoryBatchId: "batch-1" },
+        "user-1",
+      ),
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      message: "To add more stock, create a new batch.",
+    });
+    expect(state.batchCreate).not.toHaveBeenCalled();
+    expect(state.batchUpdateMany).not.toHaveBeenCalled();
+    expect(state.productUpdateMany).not.toHaveBeenCalled();
+    expect(state.movementCreate).not.toHaveBeenCalled();
   });
 
   it("reduces only the selected batch and aggregate product stock", async () => {

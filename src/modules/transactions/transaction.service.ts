@@ -515,7 +515,7 @@ async function cancelSaleWithinTransaction(
       const saleBase = await tx.sale.findUnique({ where: { id } });
       if (!saleBase) throw new ApiError(404, "Sale not found");
       const items = await tx.saleItem.findMany({ where: { saleId: id } });
-      const products = items.length ? await tx.product.findMany({ where: { id: { in: [...new Set(items.map((item) => item.productId))] } }, select: { id: true, branchId: true } }) : [];
+      const products = items.length ? await tx.product.findMany({ where: { id: { in: [...new Set(items.map((item) => item.productId))] } }, include: { unit: true } }) : [];
       const inventoryBatches = items.length ? await tx.inventoryBatch.findMany({ where: { id: { in: [...new Set(items.flatMap((item) => item.inventoryBatchId ? [item.inventoryBatchId] : []))] } } }) : [];
       const payments = await tx.customerPayment.findMany({ where: { saleId: id } });
       const creditBill = await tx.customerCreditBill.findUnique({ where: { saleId: id }, select: { id: true, createdAt: true } });

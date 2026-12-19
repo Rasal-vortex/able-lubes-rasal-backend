@@ -35,12 +35,19 @@ const batchUpdateSchema = z.object({
   mrp: batchMrp,
 }).refine(
   (batch) => batch.remainingQuantity === undefined || batch.expectedRemainingQuantity !== undefined,
-  { message: "Refresh product data before reducing batch stock", path: ["expectedRemainingQuantity"] },
+  { message: "Refresh product data before changing batch stock", path: ["expectedRemainingQuantity"] },
+).refine(
+  (batch) => batch.remainingQuantity === undefined || batch.expectedRemainingQuantity === undefined || Number(batch.remainingQuantity) <= Number(batch.expectedRemainingQuantity),
+  { message: "To add more stock, create a new batch.", path: ["remainingQuantity"] },
 ).refine(
   (batch) => batch.remainingQuantity !== undefined || batch.sellingRate !== undefined || batch.mrp !== undefined,
   { message: "Provide at least one batch field to update" },
 );
 export const productIdSchema = z.object({ id: z.uuid() });
+export const productBatchParamsSchema = z.object({ id: z.uuid(), batchId: z.uuid() });
+export const deleteProductBatchBodySchema = z.object({
+  confirmErroneousOpeningStock: z.literal(true).optional(),
+});
 const productFields = z.object({
   name: z.string().trim().min(1).max(160),
   brandId: z.uuid(),

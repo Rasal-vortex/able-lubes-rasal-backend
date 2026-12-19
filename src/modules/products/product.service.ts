@@ -52,6 +52,109 @@ export async function getProduct(id: string) {
   return productSerializer(p);
 }
 
+export async function getProductBatchManagement(id: string) {
+  return prisma.$transaction(async (tx) => {
+    const branch = await resolveDefaultBranch(tx);
+    const product = await tx.product.findFirst({
+      where: { id, branchId: branch.id },
+      include: {
+        brand: true,
+        unit: true,
+        inventoryBatches: { orderBy: [{ receivedAt: "asc" }, { id: "asc" }] },
+      },
+    });
+    if (!product) throw new ApiError(404, "Product not found");
+    return productSerializer(product);
+  });
+}
+
+export async function deleteProductBatch(
+  productId: string,
+  batchId: string,
+  input: { confirmErroneousOpeningStock?: boolean } = {},
+) {
+  try {
+    return await prisma.$transaction(async (tx) => {
+      const branch = await resolveDefaultBranch(tx);
+      const product = await tx.product.findFirst({
+        where: { id: productId, branchId: branch.id },
+      });
+      if (!product) throw new ApiError(404, "Product not found");
+
+      const batch = await tx.inventoryBatch.findFirst({
+        where: { id: batchId, productId },
+      });
+      if (!batch) throw new ApiError(404, "Batch not found for this product");
+      if (batch.status === "CANCELLED")
+        throw new ApiError(409, "This batch is cancelled and cannot be deleted.");
+      if (batch.purchaseItemId)
+        throw new ApiError(409, "Batches linked to a purchase cannot be deleted.");
+
+      const saleItemCount = await tx.saleItem.count({ where: { inventoryBatchId: batchId } });
+      if (saleItemCount > 0)
+        throw new ApiError(409, "This batch has sales history and cannot be deleted.");
+
+      const movements = await tx.stockMovement.findMany({
+        where: { inventoryBatchId: batchId },
+        select: { id: true, productId: true, type: true, direction: true, quantity: true, reason: true },
+      });
+      const onlyPairedOpeningMovement = batch.source === "OPENING"
+        && movements.length === 1
+        && movements[0].productId === productId
+        && movements[0].type === "OPENING_STOCK"
+        && movements[0].direction === "IN"
+        && movements[0].reason === "Initial product batch"
+        && movements[0].quantity.eq(batch.receivedQuantity);
+      const hasNoStockHistory = batch.source !== "PURCHASE"
+        && movements.length === 0
+        && batch.receivedQuantity.isZero()
+        && batch.remainingQuantity.isZero();
+      if (!onlyPairedOpeningMovement && !hasNoStockHistory) {
+        if (movements.length > 0)
+          throw new ApiError(409, "This batch has inventory history that must be retained.");
+        throw new ApiError(409, "This batch does not meet the safe deletion requirements.");
+      }
+      if (onlyPairedOpeningMovement && !batch.remainingQuantity.eq(batch.receivedQuantity))
+        throw new ApiError(409, "This batch has changed since opening stock was recorded and cannot be deleted.");
+      if (onlyPairedOpeningMovement && batch.remainingQuantity.gt(0) && !input.confirmErroneousOpeningStock)
+        throw new ApiError(409, "Confirm that this opening-stock entry was entered by mistake before removing its stock.");
+
+      const aggregate = await tx.inventoryBatch.aggregate({
+        where: { productId },
+        _sum: { remainingQuantity: true },
+      });
+      if (!(aggregate._sum.remainingQuantity ?? new Prisma.Decimal(0)).eq(product.currentStock))
+        throw new ApiError(409, "Product stock does not match its batches. Reconcile stock before deleting a batch.");
+
+      const changedProduct = await tx.product.updateMany({
+        where: { id: productId, branchId: branch.id, currentStock: product.currentStock },
+        data: { currentStock: { decrement: batch.remainingQuantity } },
+      });
+      if (changedProduct.count !== 1)
+        throw new ApiError(409, "Product stock changed while deleting the batch. Refresh and review it again.");
+
+      // Only the exact opening movement paired with this confirmed erroneous batch is removed.
+      if (onlyPairedOpeningMovement) await tx.stockMovement.delete({ where: { id: movements[0].id } });
+      await tx.inventoryBatch.delete({ where: { id: batchId } });
+      await synchronizeProductListingDefault(tx, productId);
+
+      const updatedProduct = await tx.product.findUniqueOrThrow({
+        where: { id: productId },
+        include: {
+          brand: true,
+          unit: true,
+          inventoryBatches: { orderBy: [{ receivedAt: "asc" }, { id: "asc" }] },
+        },
+      });
+      return { deletedBatchId: batchId, product: productSerializer(updatedProduct) };
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 15_000 });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && ["P2003", "P2034"].includes(error.code))
+      throw new ApiError(409, "Batch history or stock changed while deleting. Refresh the product and review it again.");
+    throw error;
+  }
+}
+
 export async function createProduct(data: any, userId: string) {
   const { qty = 0, batches, branchId: _ignoredBranchId, ...product } = data;
   try {
@@ -157,7 +260,7 @@ export async function updateProduct(id: string, data: any, userId?: string, user
     const brand = await tx.brand.findUnique({ where: { id: product.brandId } });
     const unit = await tx.unit.findUnique({ where: { id: product.unitId } });
     const inventoryBatches = await tx.inventoryBatch.findMany({
-      where: productUpdateIncludes.inventoryBatches.where,
+      where: { productId: id, ...productUpdateIncludes.inventoryBatches.where },
       orderBy: productUpdateIncludes.inventoryBatches.orderBy,
       // Keep the same full batch payload the previous include returned.
     });
@@ -231,7 +334,7 @@ export async function updateProduct(id: string, data: any, userId?: string, user
 
           const updateIds: string[] = batchPricing.updates.map((batch: any) => batch.id);
           const existingBatches = updateIds.length
-            ? await tx.inventoryBatch.findMany({ where: { id: { in: updateIds }, productId: id, status: "ACTIVE" } })
+            ? await tx.inventoryBatch.findMany({ where: { id: { in: updateIds }, productId: id, status: { in: ["ACTIVE", "DEPLETED"] } } })
             : [];
           if (existingBatches.length !== updateIds.length)
             throw new ApiError(409, "One or more batches are no longer available; refresh the product and retry");
@@ -245,11 +348,11 @@ export async function updateProduct(id: string, data: any, userId?: string, user
             if (requestedQuantity !== undefined) {
               validateQuantity(change.remainingQuantity, product.unit, { allowZero: true });
               if (!new Prisma.Decimal(change.expectedRemainingQuantity).eq(existing.remainingQuantity))
-                throw new ApiError(409, "Batch stock changed since this product was opened. Refresh the product data before reducing stock.");
+                throw new ApiError(409, "Batch stock changed since this product was opened. Refresh the product data before changing its quantity.");
               if (requestedQuantity.gt(existing.remainingQuantity))
-                throw new ApiError(400, "Increase stock by adding a new batch; existing batch quantities cannot be increased");
-              if (requestedQuantity.lt(existing.remainingQuantity) && userRole !== "ADMIN")
-                throw new ApiError(403, "Only Admin users can reduce batch stock");
+                throw new ApiError(400, "To add more stock, create a new batch.");
+              if (!requestedQuantity.eq(existing.remainingQuantity) && userRole !== "ADMIN")
+                throw new ApiError(403, "Only Admin users can change batch quantities");
             }
 
             const nextSellingRate = change.sellingRate === undefined ? existing.sellingRate : new Prisma.Decimal(change.sellingRate);
@@ -271,14 +374,14 @@ export async function updateProduct(id: string, data: any, userId?: string, user
                 where: {
                   id: existing.id,
                   productId: id,
-                  status: "ACTIVE",
+                  status: { in: ["ACTIVE", "DEPLETED"] },
                   ...(requestedQuantity !== undefined ? { remainingQuantity: new Prisma.Decimal(change.expectedRemainingQuantity) } : {}),
                 },
                 data: batchData as any,
               });
               if (changed.count !== 1) {
                 if (requestedQuantity !== undefined)
-                  throw new ApiError(409, "Batch stock changed since this product was opened. Refresh the product data before reducing stock.");
+                  throw new ApiError(409, "Batch stock changed since this product was opened. Refresh the product data before changing its quantity.");
                 throw new ApiError(409, "A batch changed while saving; refresh the product and retry");
               }
             }
@@ -320,8 +423,15 @@ export async function updateProduct(id: string, data: any, userId?: string, user
             if (batch.clientKey) createdByKey.set(batch.clientKey, createdBatch);
           }
 
+          await tx.inventoryBatch.updateMany({
+            where: { productId: id, status: "ACTIVE", remainingQuantity: new Prisma.Decimal(0) },
+            data: { status: "DEPLETED" },
+          });
+
           let selectedDefault: any = null;
-          if (batchPricing.defaultBatchKey) {
+          // With no stock, there can be no eligible default. Ignore any stale client selection;
+          // synchronization clears batch flags while retaining the last product prices.
+          if (batchPricing.defaultBatchKey && currentStock.gt(0)) {
             selectedDefault = updatedById.get(batchPricing.defaultBatchKey) ?? createdByKey.get(batchPricing.defaultBatchKey);
             if (!selectedDefault) selectedDefault = await tx.inventoryBatch.findFirst({ where: { id: batchPricing.defaultBatchKey, productId: id, status: "ACTIVE", remainingQuantity: { gt: 0 } } });
             if (!selectedDefault || selectedDefault.status !== "ACTIVE" || !new Prisma.Decimal(selectedDefault.remainingQuantity).gt(0))

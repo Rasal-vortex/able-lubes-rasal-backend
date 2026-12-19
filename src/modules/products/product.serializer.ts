@@ -27,6 +27,7 @@ export const productSerializer = (p: any) => {
       remainingQuantity: batch.remainingQuantity.toString(),
       receivedAt: batch.receivedAt,
       source: batch.source,
+      status: batch.status,
     })),
   };
 };

@@ -8,6 +8,8 @@ import { resolveDefaultBranch } from "../../shared/branch.js";
 
 const dec = (n: number | string) => new Prisma.Decimal(n);
 export async function createAdjustment(input: any, userId: string) {
+  if (input.direction === "IN" && input.inventoryBatchId)
+    throw new ApiError(400, "To add more stock, create a new batch.");
   return prisma.$transaction(
     async (tx) => {
       const branch = await resolveDefaultBranch(tx);
@@ -15,6 +17,12 @@ export async function createAdjustment(input: any, userId: string) {
         where: { id: input.productId, active: true, branchId: branch.id },
       });
       if (!product) throw new ApiError(404, "Active product not found");
+      const batchAggregate = await tx.inventoryBatch.aggregate({
+        where: { productId: product.id },
+        _sum: { remainingQuantity: true },
+      });
+      if (!(batchAggregate._sum.remainingQuantity ?? new Prisma.Decimal(0)).eq(product.currentStock))
+        throw new ApiError(409, "Product stock does not match its batches. Reconcile stock before adjusting inventory.");
       const unit = await tx.unit.findUnique({ where: { id: product.unitId } });
       if (!unit) throw new ApiError(409, "Product unit is unavailable");
       validateQuantity(input.quantity, unit);
@@ -29,7 +37,7 @@ export async function createAdjustment(input: any, userId: string) {
         )
           throw new ApiError(
             400,
-            "Stock increases require positive purchase and selling rates",
+            "Stock increases for a new batch require positive purchase and selling rates",
           );
         const batch = await tx.inventoryBatch.create({
           data: {

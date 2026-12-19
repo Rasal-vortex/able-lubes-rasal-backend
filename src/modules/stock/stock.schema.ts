@@ -33,19 +33,21 @@ export const adjustmentSchema = z
   })
   .superRefine((value, context) => {
     if (value.direction === "IN") {
-      if (value.inventoryBatchId)
+      if (value.inventoryBatchId) {
         context.addIssue({
           code: "custom",
           path: ["inventoryBatchId"],
-          message: "Do not select a batch for stock increases",
+          message: "To add more stock, create a new batch.",
         });
-      for (const field of ["purchaseRate", "sellingRate"] as const) {
-        if (value[field] === undefined)
-          context.addIssue({
-            code: "custom",
-            path: [field],
-            message: `${field === "purchaseRate" ? "Purchase" : "Selling"} rate must be greater than zero`,
-          });
+      } else {
+        for (const field of ["purchaseRate", "sellingRate"] as const) {
+          if (value[field] === undefined)
+            context.addIssue({
+              code: "custom",
+              path: [field],
+              message: `${field === "purchaseRate" ? "Purchase" : "Selling"} rate must be greater than zero`,
+            });
+        }
       }
     } else {
       if (!value.inventoryBatchId)

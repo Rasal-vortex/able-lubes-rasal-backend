@@ -162,12 +162,31 @@ describe("purchase receipt and supplier payment workflows", () => {
     const preview = await apiRequest<any>(baseUrl, `/purchases/${source.id}/cancel-preview`, { method: "POST", token, body: previewInput });
     expect(preview.response.status, JSON.stringify(preview.body)).toBe(200);
     expect(preview.body.data.reallocations).toEqual([expect.objectContaining({ targetPurchaseNumber: target.supplierInvoiceNumber, amount: "2000.00" })]);
+    const sourceBatchId = source.items[0].inventoryBatch.id;
+    const [stockBeforeCancellation, movementsBeforeCancellation] = await Promise.all([
+      prisma.product.findUniqueOrThrow({ where: { id: ids.productId }, select: { currentStock: true } }),
+      prisma.stockMovement.count({ where: { productId: ids.productId } }),
+    ]);
     const cancelled = await apiRequest<any>(baseUrl, `/purchases/${source.id}/cancel`, { method: "POST", token, body: {
       ...previewInput, idempotencyKey: randomUUID(), previewToken: preview.body.data.previewToken,
     } });
     expect(cancelled.response.status).toBe(200);
     expect(cancelled.body.data.status).toBe("CANCELLED");
     expect(cancelled.body.data.refundSummary).toEqual({ receivedNow: "0.00", pending: "0.00" });
+    const [sourceBatchAfterCancellation, sourceMovementsAfterCancellation, productAfterCancellation] = await Promise.all([
+      prisma.inventoryBatch.findUniqueOrThrow({ where: { id: sourceBatchId }, select: { remainingQuantity: true } }),
+      prisma.stockMovement.count({ where: { productId: ids.productId } }),
+      prisma.product.findUniqueOrThrow({ where: { id: ids.productId }, select: { currentStock: true } }),
+    ]);
+    // Purchase cancellation is intentionally financial-only: it does not reverse received inventory.
+    expect(sourceBatchAfterCancellation.remainingQuantity.toString()).toBe("1");
+    expect(sourceMovementsAfterCancellation).toBe(movementsBeforeCancellation);
+    expect(productAfterCancellation.currentStock.toString()).toBe(stockBeforeCancellation.currentStock.toString());
+    const purchaseBatchDelete = await apiRequest<any>(baseUrl, `/products/${ids.productId}/batches/${sourceBatchId}`, {
+      method: "DELETE", token, body: { confirmErroneousOpeningStock: true },
+    });
+    expect(purchaseBatchDelete.response.status).toBe(409);
+    expect(await prisma.inventoryBatch.count({ where: { id: sourceBatchId } })).toBe(1);
     const targetAllocation = await prisma.supplierPaymentReallocation.findFirstOrThrow({ where: { sourcePurchaseId: source.id, targetPurchaseId: target.id } });
     expect(targetAllocation.amount.toString()).toBe("2000");
 

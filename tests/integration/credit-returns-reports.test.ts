@@ -124,6 +124,30 @@ describe("credit settlement, returns, reports, and branch attribution", () => {
     expect(daily.body.data.salesReturns.some((row: any) => row.id === created.body.data.id && row.items.some((item: any) => item.quantity === "0.125" && item.displayUnitSymbol === "ml"))).toBe(true);
   });
 
+  it("restores a sold-out batch to its original ID when a later return is recorded", async () => {
+    const sale = await makeSale({ key: "return", quantity: 10, rate: 600, allocations: [{ method: "CASH", amount: 6000 }] });
+    const saleItem = await prisma.saleItem.findFirstOrThrow({ where: { saleId: sale.id }, select: { id: true, inventoryBatchId: true } });
+    const depletedBatch = await prisma.inventoryBatch.findUniqueOrThrow({ where: { id: saleItem.inventoryBatchId! } });
+    expect(depletedBatch.status).toBe("DEPLETED");
+    expect(depletedBatch.remainingQuantity.toString()).toBe("0");
+
+    const returned = await apiRequest<any>(baseUrl, `/sales/${sale.id}/returns`, { method: "POST", token, body: {
+      idempotencyKey: randomUUID(), reason: "Return after depletion", settlementType: "REFUND",
+      items: [{ saleItemId: saleItem.id, quantity: 1 }], refunds: [{ amount: 600, method: "CASH" }],
+    } });
+    expect(returned.response.status).toBe(201);
+    const [restoredBatch, product, returnMovement] = await Promise.all([
+      prisma.inventoryBatch.findUniqueOrThrow({ where: { id: saleItem.inventoryBatchId! } }),
+      prisma.product.findUniqueOrThrow({ where: { id: testProducts.get("return")!.id } }),
+      prisma.stockMovement.findFirstOrThrow({ where: { productId: testProducts.get("return")!.id, type: "SALE_RETURN" } }),
+    ]);
+    expect(restoredBatch.status).toBe("ACTIVE");
+    expect(restoredBatch.remainingQuantity.toString()).toBe("1");
+    expect(product.currentStock.toString()).toBe("1");
+    expect(returnMovement.inventoryBatchId).toBe(saleItem.inventoryBatchId);
+    expect(returnMovement.quantity.toString()).toBe("1");
+  });
+
   it("creates a pending refund for a return and supports partial settlements through completion", async () => {
     const sale = await makeSale({ key: "return", quantity: 0.25, rate: 600, allocations: [{ method: "CASH", amount: 150 }] });
     const saleItem = await prisma.saleItem.findFirstOrThrow({ where: { saleId: sale.id }, select: { id: true } });
